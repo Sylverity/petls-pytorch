@@ -17,6 +17,12 @@
 
 ### Changed
 
+- Refresh the locked PyTorch, certifi, pytest, pytest-benchmark, Ruff, mypy, and
+  setuptools versions. Update the pinned Python setup, uv setup, CodeQL, and
+  PyPI publishing actions.
+- Add generated weighted directed-graph tests for the dFlag parser and simplex
+  enumeration, checked against the existing brute-force reference.
+
 - Update Matplotlib, Ruff, and pinned GitHub Actions; use uv 0.11.6 consistently
   in CI, security, and release workflows to keep lockfile validation reproducible.
 

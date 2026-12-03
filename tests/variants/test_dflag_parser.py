@@ -127,6 +127,28 @@ def test_clique_expansion_matches_bruteforce_enumeration():
     assert filtrations == expected_filtrations
 
 
+@pytest.mark.parametrize("seed", range(8))
+def test_generated_flag_graphs_match_bruteforce(tmp_path, seed):
+    """Round-trip bounded weighted graphs and compare with a direct enumeration."""
+    rng = np.random.default_rng(seed)
+    size = seed % 4 + 2
+    vertex_weights = rng.integers(-3, 4, size=size)
+    edge_weights = rng.integers(-3, 4, size=(size, size))
+    edge_present = rng.random((size, size)) < seed / 7
+    np.fill_diagonal(edge_present, False)
+
+    lines = ["dim 0", " ".join(map(str, vertex_weights)), "dim 1"]
+    lines.extend(f"{i} {j} {edge_weights[i, j]}" for i, j in zip(*np.nonzero(edge_present)))
+    path = tmp_path / "generated.flag"
+    path.write_text("\n".join(lines) + "\n")
+
+    graph = _read_flag_file(str(path))
+    np.testing.assert_array_equal(graph.vertex_weights, vertex_weights)
+    np.testing.assert_array_equal(graph.edge_present, edge_present)
+    np.testing.assert_array_equal(graph.edge_weights[edge_present], edge_weights[edge_present])
+    assert _enumerate_directed_simplices(graph, 3) == _bruteforce_directed_simplices(graph, 3)
+
+
 def test_dflag_preserves_edge_presence_and_face_monotone_filtrations(tmp_path):
     """Every parsed edge contributes, and every coface dominates its faces."""
     sparse_path = tmp_path / "signed_edges.flag"
