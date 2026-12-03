@@ -11,6 +11,10 @@
 - [ ] `mypy src/petls_pytorch benchmark` passes
 - [ ] Documentation and changelog updated when user-facing behavior changed
 
+## Maintainer review
+
+<!-- For changes to numerical algorithms, public APIs, or release workflows, request review from another maintainer. Link reference tests or parity results for numerical changes. -->
+
 ## Numerical or performance impact
 
 <!-- Describe numerical tolerance, device/dtype, allocation, or benchmark impact. Write "None" when not applicable. -->

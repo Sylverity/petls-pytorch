@@ -78,6 +78,9 @@ uv run --frozen pytest -m "not parity" --cov=petls_pytorch --cov-report=term-mis
 - Add or update tests for behavior changes and regressions.
 - Update `README.md`, `CHANGELOG.md`, and public docstrings when user-facing behavior changes.
 - Preserve CPU behavior when changing CUDA paths, and test device and dtype handling explicitly.
+- Request an independent maintainer review before merging changes to numerical
+  algorithms, public APIs, or release workflows. Include reference tests or parity
+  results for numerical changes so reviewers can check the impact.
 - Include benchmark evidence for performance claims.
 - Do not commit generated distributions, caches, profiles, or benchmark output.
 
