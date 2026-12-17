@@ -35,7 +35,9 @@ def _symmetrize_lower(L: torch.Tensor) -> torch.Tensor:
 def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> torch.Tensor:
     """Compute a sparse boundary Gram matrix and return a dense tensor."""
     B = B.to(dtype=dtype)
-    if B.device.type != "cpu" or B.shape[0] * B.shape[1] <= 150_000:
+    # Large incidence matrices have only a handful of entries per column.
+    # Keep the product sparse on CUDA as well as CPU until the final Gram.
+    if B.shape[0] * B.shape[1] <= 150_000 or B._nnz() > B.numel() // 8:
         B_dense = B.to_dense()
         if transpose_left:
             return B_dense.T @ B_dense
@@ -51,6 +53,8 @@ def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> t
             if transpose_left:
                 return cast(torch.Tensor, torch.sparse.mm(B.t(), B).to_dense())
             return cast(torch.Tensor, torch.sparse.mm(B, B.t()).to_dense())
+    except torch.OutOfMemoryError:
+        raise
     except RuntimeError:
         B_dense = B.to_dense()
         if transpose_left:

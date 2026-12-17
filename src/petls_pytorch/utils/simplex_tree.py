@@ -14,6 +14,7 @@ def simplex_tree_boundaries_filtrations(
     simplex_tree,
     sign_convention: str = "python",
     return_simplices: bool = False,
+    minimum_dimension: int = 0,
 ):
     """Extract sparse boundary matrices and per-dimension filtrations from a Gudhi simplex tree.
 
@@ -38,7 +39,7 @@ def simplex_tree_boundaries_filtrations(
     if sign_convention not in ("python", "cpp"):
         raise ValueError("sign_convention must be 'python' or 'cpp'")
 
-    max_dim = simplex_tree.dimension()
+    max_dim = max(simplex_tree.dimension(), minimum_dimension)
     if max_dim < 0:
         if return_simplices:
             return [], [[]], [[]]

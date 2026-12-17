@@ -101,6 +101,8 @@ def choose_filtrations(
         'log'       -> logarithmically spaced (good when range spans orders of magnitude)
         'early'     -> densely sample early filtrations where complex grows fastest
     """
+    if mode == "final":
+        return filtrations[-1:]
     if len(filtrations) <= num_samples:
         return filtrations
 

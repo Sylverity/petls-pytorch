@@ -31,13 +31,34 @@ scales = alpha.get_all_filtrations(
 
 Weighted vertex births, including negative filtration values, are retained.
 `max_alpha_square` limits Gudhi construction. Filtration enumeration includes
-vertex births and merges near-duplicate scales by default.
+vertex births and merges near-duplicate scales by default. Alpha prunes above
+`max_dim`. For a 3D cavity calculation keep triangles and tetrahedra with
+`max_dim=3`, then query dimension 2. A filled tetrahedron has β₂=0 whereas
+its two-dimensional skeleton has β₂=1.
 
 ### Rips complexes
 
 For `Rips`, `max_dim` is the highest dimension reported through the public API.
 One additional simplex dimension may be retained internally so the
 top-dimensional Laplacian includes its up term.
+
+```python
+from petls_pytorch import Rips
+
+print(Rips.estimate_construction(n_points=300, max_dim=3))
+graph = Rips(points=positions, threshold=1.5, max_dim=2, max_simplices=2_000_000)
+print(graph.simplex_count)
+```
+
+The estimate counts simplices and COO boundary entries for the complete graph.
+It is an upper bound with a distance cutoff. `boundary_coo_bytes` excludes the
+tree, coordinate lists, working memory and CPU mirrors. An unthresholded
+300-point Rips complex with default dimensions would contain 19,918,128,985
+simplices. The default cap rejects that request before expansion. When a
+finite threshold could fit, the guard counts cliques in the one-skeleton,
+stopping when the cap is exceeded. The directed flag builder enforces the
+same cap during enumeration. Set `max_simplices=None` to opt out explicitly.
+The simplex budget is independent of the Laplacian allocation limits.
 
 ### Directed-flag files
 
@@ -58,6 +79,11 @@ its weight is zero or negative; a missing edge remains absent. Self-loops,
 duplicate rows, and non-finite weights are rejected. A simplex filtration is
 the maximum of its vertex and directed-edge weights, so every face appears no
 later than its cofaces.
+
+Directed adjacency lists and boundary triplets keep zero-valued edges without
+allocating vertex-by-vertex dense arrays. The sheaf constructor also consumes
+sparse coboundaries. For manual use, `sst.apply_restriction_function()` still
+returns dense matrices by default. Pass `sparse_output=True` for COO.
 
 ## Topology and localization
 
@@ -137,8 +163,16 @@ Schur-complement calculation and observes the configured allocation guard.
 
 - `device` defaults to CPU. Pass `"cuda"` explicitly or `"auto"` to use an
   available GPU. Settings are object-local.
-- `dtype` accepts `torch.float32` or `torch.float64`; weighted Alpha defaults to
-  `float64`.
+- All complexes default to `torch.float64`. Set `dtype=torch.float32` to
+  trade precision for smaller dense matrices. The default `zero_rtol` is
+  `max(1e-7, 8 * eps(dtype))`, about 9.54e-7 for float32. An explicit
+  tolerance, including zero, takes precedence. Near-zero physical modes
+  can still be indistinguishable from roundoff. Recheck small gaps in float64.
+- Each filtered boundary retains at most 16 sparse slices and 8 MiB of tensor
+  payload per device or mirror. Adjacent scales that select the same rows and
+  columns share a cache entry. Inspect `complex_.cached_submatrix_bytes` and
+  release retained slices with `complex_.clear_cache()`. This leaves the
+  boundary matrices and persistence information intact.
 - `zero_atol` and `zero_rtol` define the scale-aware zero test
   `abs(λ) <= zero_atol + zero_rtol * max(abs(spectrum))`.
 - `max_matrix_rows` and `max_matrix_bytes` guard dense allocations before
@@ -183,7 +217,7 @@ relative_tolerance=1e-3)` exposes the same implementation. Sparse operator
 applications, Rayleigh–Ritz iterations, and residual checks run on the requested
 device in float64; CPU sparse geometry/indexing is still used during construction.
 Small problems use a complete device solve internally and return the requested
-leading modes. The measured crossover limits are 1,536 rows on CPU and 2,560 on
+leading modes. The measured crossover limits are 1,792 rows on CPU and 3,328 on
 CUDA. Dense workspace and row guards take precedence: if a complete solve would
 exceed either guard, the solver uses range iteration when its workspace fits.
 Larger problems use a block iteration through public Torch APIs.
@@ -233,7 +267,32 @@ The explicit dense CUDA solver also transfers matrices of 2–512 rows to CPU
 for eigendecomposition; the partial API's complete small-matrix route stays on
 the requested device.
 
+### Understanding incomplete results
+
+Dense full summaries use eigenpairs to check residuals around the real kernel
+boundary, orthogonality of the sampled vectors, the spectral sign and finiteness. A failed check suppresses the gap.
+A float32 disagreement with independent homology is flagged for verification.
+A real/modular discrepancy on its own is not grounds to discard a real mode in
+float64. `spectra()` remains the eigenvalues-only API for the default algorithm.
+
+Ordinary sparse summaries use whole-matrix counts on zero or diagonal operators
+and small complete solves. A boundary-only complex can grow its block search
+until a positive value brackets the recovered kernel, within the workspace
+limit, 256-vector cap and the sparse solver's row constraint. With no trustworthy
+total, `spectral_nullity` and any Betti count inferred from it are `None`.
+`nullity_lower_bound` records the validated numerical zero directions, with zero
+as the conservative fallback. Gudhi homology remains available independently.
+These checks are numerical diagnostics, not rigorous eigenvalue bounds.
+
+See the [multiscale guide](multiscale.md) for array layouts, gap validity,
+full and partial summaries, trajectories and participation.
+
 ## Benchmarks
+
+[December measurements](benchmarks-2026-12-17.md) include repeat-level timings
+and scientific checks. Use `--preset large` for the final 900-point Alpha
+2-Laplacian, `--preset persistent` for two intervals on a 1,500-point Alpha
+torus and `--preset quick` for the larger mixed workload.
 
 For a repeatable comparison of the current default and full-spectrum solvers:
 

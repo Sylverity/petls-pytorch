@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-import numpy as np
 from scipy.sparse import coo_matrix
 
 from petls_pytorch.core.complex import Complex
@@ -75,7 +74,7 @@ class sheaf_simplex_tree:
                 return i
         return len(simplex)
 
-    def apply_restriction_function(self) -> tuple[list[np.ndarray], list[list[float]]]:
+    def apply_restriction_function(self, *, sparse_output: bool = False):
         """Build coboundaries and filtrations from the sheaf data.
 
         Returns
@@ -102,12 +101,12 @@ class sheaf_simplex_tree:
                     coeff = sign * self.restriction(simplex_list, coface_list, self)
                     coboundaries_triples[dim].append((coface, simplex, coeff))
 
-        return self.reindex_coboundaries(coboundaries_triples), [
+        return self.reindex_coboundaries(coboundaries_triples, sparse_output=sparse_output), [
             list(values) for values in self.filtrations_by_dimension
         ]
 
-    def reindex_coboundaries(self, coboundaries_triples):
-        """Build dense matrices in the deterministic simplex-tree order."""
+    def reindex_coboundaries(self, coboundaries_triples, *, sparse_output=False):
+        """Build sparse or dense matrices in the deterministic simplex-tree order."""
         coboundaries = []
         for dim in range(self.complex_dim):
             row = []
@@ -123,8 +122,9 @@ class sheaf_simplex_tree:
                 len(self.simplices_by_dimension[dim + 1]),
                 len(self.simplices_by_dimension[dim]),
             )
-            coboundary = coo_matrix((data, (row, col)), shape=shape).toarray()
-            coboundaries.append(coboundary)
+            coboundary = coo_matrix((data, (row, col)), shape=shape)
+            coboundary.eliminate_zeros()
+            coboundaries.append(coboundary if sparse_output else coboundary.toarray())
 
         return coboundaries
 
@@ -152,13 +152,13 @@ class PersistentSheafLaplacian(Complex):
         device=None,
         dtype=None,
         zero_atol: float = 1e-8,
-        zero_rtol: float = 1e-7,
+        zero_rtol: float | None = None,
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
     ):
         if sst is not None:
-            coboundaries, filtrations = sst.apply_restriction_function()
+            coboundaries, filtrations = sst.apply_restriction_function(sparse_output=True)
             boundaries = [x.T for x in coboundaries]
         elif boundaries is None or filtrations is None:
             raise TypeError(

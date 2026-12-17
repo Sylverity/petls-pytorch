@@ -18,6 +18,8 @@ from pathlib import Path
 import platform
 import subprocess
 import time
+import threading
+from contextlib import contextmanager
 from typing import cast
 
 import numpy as np
@@ -99,10 +101,47 @@ def validate_results(
     }
 
 
+@contextmanager
+def memory_sample(device):
+    """Process RSS (sampled) and peak PyTorch CUDA allocations during one suite."""
+    stop = threading.Event()
+    measurements = {}
+    status = Path("/proc/self/status")
+
+    def sample():
+        while True:
+            for line in status.read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) * 1024
+                    measurements.setdefault("initial_rss_bytes", rss)
+                    measurements["peak_rss_bytes"] = max(rss, measurements.get("peak_rss_bytes", 0))
+                    break
+            if stop.wait(0.02):
+                return
+
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    thread = threading.Thread(target=sample, daemon=True) if status.exists() else None
+    if thread:
+        thread.start()
+    try:
+        yield measurements
+    finally:
+        stop.set()
+        if thread:
+            thread.join()
+        if device == "cuda":
+            measurements["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated()
+
+
 def provenance() -> dict:
     root = Path(__file__).resolve().parents[1]
-    files = sorted([*root.glob("src/**/*.py"), *root.glob("benchmark/*.py"), root / "uv.lock"])
-    hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    import petls_pytorch
+
+    package = Path(petls_pytorch.__file__).resolve().parent
+    files = {str(p.relative_to(root)): p for p in [*root.glob("benchmark/*.py"), root / "uv.lock"]}
+    files.update({f"src/petls_pytorch/{p.relative_to(package)}": p for p in package.rglob("*.py")})
+    hashes = {name: hashlib.sha256(p.read_bytes()).hexdigest() for name, p in files.items()}
     cpuinfo = Path("/proc/cpuinfo")
     cpu = platform.processor()
     if cpuinfo.exists():
@@ -116,6 +155,11 @@ def provenance() -> dict:
         )
     return {
         "created_utc": datetime.now(timezone.utc).isoformat(),
+        "package_source_sha256": hashlib.sha256(
+            json.dumps(
+                {k: v for k, v in hashes.items() if k.startswith("src/")}, sort_keys=True
+            ).encode()
+        ).hexdigest(),
         "git_revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=root, text=True
         ).strip(),
@@ -152,6 +196,11 @@ def summarize_runs(suites: list[BenchmarkSuiteResult], checks: list[dict]) -> di
         "min_query_seconds": min(query_seconds),
         "max_query_seconds": max(query_seconds),
         "median_pipeline_seconds": float(np.median(pipeline_seconds)),
+        "min_pipeline_seconds": min(pipeline_seconds),
+        "max_pipeline_seconds": max(pipeline_seconds),
+        "median_operator_seconds": float(
+            np.median([sum(r.build_time_ms for r in suite.results) / 1000 for suite in suites])
+        ),
         "median_complex_build_seconds": float(
             np.median([s["complex_build_time_sec"] for s in summaries])
         ),
@@ -211,6 +260,7 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     report = {
         "metadata": provenance(),
+        "memory_by_repeat": {},
         "preset": args.preset,
         "configs": configs,
         "dtype": "float64",
@@ -243,7 +293,10 @@ def main() -> int:
                 dtype="float64",
                 verbose=False,
             )
-            suite = runner.run_suite(label, configs)
+            with memory_sample(device) as memory:
+                suite = runner.run_suite(label, configs)
+            if not warmup:
+                report["memory_by_repeat"][label] = memory
             print(
                 f"Finished {label}: {suite.summary()['attempted_time_sec']:.3f}s query time ({time.perf_counter() - started:.1f}s elapsed)",
                 flush=True,

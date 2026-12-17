@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-17
+
+### Added
+
+- Add multiscale signatures, persistent surfaces, streamed trajectories,
+  Betti-only sweeps, optional localization, CSV, NumPy and PyTorch exports.
+- Add a Rips construction estimate, a default two-million-simplex cap for Rips
+  and directed flags, and bounded filtration caches with explicit eviction.
+- Add analytic graph, weighted-crystal and sparse scaling benchmarks. Measure
+  Alpha cavities with tetrahedra retained and report per-repeat memory.
+
+### Fixed
+
+- Default to float64 and choose a precision-aware zero threshold when omitted.
+  Check dense summary eigenpairs near the kernel before reporting a gap.
+- Use full nullity diagnostics or bounded adaptive recovery for sparse summaries.
+  Unknown totals are reported separately from numerical lower bounds.
+- Avoid dense directed graph and sheaf boundaries. Reuse CPU boundary mirrors,
+  assemble CSR operators directly and use sparse CUDA Gram products on large,
+  sparsely populated boundaries. Retune CPU and CUDA dispatch limits.
 
 ### Security
 

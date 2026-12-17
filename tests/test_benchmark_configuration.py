@@ -284,3 +284,49 @@ def test_full_and_partial_benchmarks_keep_matched_requests_and_fields(tmp_path):
     assert all(row.betti_source == "gudhi_persistence" for row in full + partial)
     assert all(row.total_time_ms >= row.build_time_ms + row.eigs_time_ms for row in full + partial)
     assert validate_results(partial, full)["failed"] == 0
+
+
+def test_presets_keep_tetrahedra_for_cavity_queries():
+    from benchmark.__main__ import PRESETS
+
+    for preset in ("standard", "quick", "large"):
+        for config in PRESETS[preset]["configs"]:
+            if config["complex_type"] == "alpha":
+                assert config["max_dim"] > max(config["dims"]) == 2
+    ds = generate_dataset("torus", 40, max_dim=3, num_filtrations=1, filtration_mode="final")
+    assert len(ds["filtrations"]) == 1
+    assert ds["complex"].betti_numbers_at(ds["filtrations"][0])[2] == 0
+
+
+def test_scientific_benchmark_small(tmp_path):
+    from benchmark.science import analytic, directed_graph, repeated_paths
+
+    assert analytic("cpu")["weighted_octahedron"] == "passed"
+    assert directed_graph(1, 100)["nonzeros"] == 300
+    assert repeated_paths("cpu", 1, 8)["matrix_rows"] == 80
+
+
+def test_plot_includes_setup_and_rejects_partial_runs(tmp_path):
+    import json
+    from benchmark.plot_comparison import measurements
+
+    row = dict(
+        failed_requests=0,
+        skipped_requests=0,
+        validation_failures=0,
+        requests_per_repeat=2,
+        validated_requests=6,
+        repeat_summaries=[dict(attempted_time_sec=t, complex_build_time_sec=1) for t in (1, 4, 3)],
+    )
+    results = {
+        name: row.copy()
+        for name in ("partial_cpu", "eigvalsh_cpu", "partial_cuda", "eigvalsh_cuda")
+    }
+    data = dict(preset="standard", measured_repeats=3, results=results)
+    path = tmp_path / "comparison.json"
+    path.write_text(json.dumps(data))
+    assert measurements(path)[1].tolist() == [[2, 4, 5]] * 4
+    results["partial_cuda"]["validated_requests"] -= 1
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Incomplete comparison"):
+        measurements(path)

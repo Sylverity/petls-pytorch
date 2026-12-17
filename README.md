@@ -30,44 +30,44 @@ represent its two independent one-dimensional classes. The
 
 ## Performance
 
-Measured **October 7, 2026** on an Intel Core i7-13700K and RTX 4070 Ti
-(WSL2, PyTorch 2.13.0, CUDA 13.0). Both devices use **float64**, the same
-seeded inputs, and four CPU threads. Times are medians of three measured runs
-after one warmup per solver/device.
+On a **10,900-row** Alpha Laplacian, the default solver returned eight positive
+modes in **1.05 s on CUDA** and **1.32 s on CPU**, including complex construction.
+The full spectrum took 7.12 s and 13.15 s, respectively. On smaller problems
+the full solver was often faster. Choose it when you need every eigenvalue.
 
-| Workload | Solver | CPU pipeline | CUDA pipeline |
-|---|---|---:|---:|
-| Standard: 78 queries, up to 2,399 rows | Default: up to 8 positive modes | 3.02 s | 2.38 s |
-| Standard: 78 queries, up to 2,399 rows | Full spectrum | 2.61 s | 1.99 s |
-| Larger matrices: 48 queries, up to 5,990 rows | Default: up to 8 positive modes | 5.11 s | 6.03 s |
-| Larger matrices: 48 queries, up to 5,990 rows | Full spectrum | 9.76 s | 6.39 s |
+| Workload | CPU, up to 8 modes | CUDA, up to 8 modes | CPU, full | CUDA, full |
+|---|---:|---:|---:|---:|
+| Standard · 78 queries · up to 2,377 rows | 3.58 s | 2.69 s | 3.36 s | 2.11 s |
+| Mixed · 48 queries · up to 5,990 rows | 6.25 s | 5.76 s | 11.56 s | 5.40 s |
+| Persistent · 2 queries · up to 7,455 rows | 2.26 s | 2.58 s | 7.05 s | 3.48 s |
+| Large · 1 ordinary query · 10,900 rows | 1.32 s | 1.05 s | 13.15 s | 7.12 s |
 
-Pipeline time includes dataset/complex construction once plus all query work:
-operator construction, eigensolving, homology, and result processing. Warmup,
-validation, and file writes are excluded. All **1,512 measured requests** across
-both workloads completed without failures or skips; every requested positive
-mode passed comparison with the matching full CPU spectrum.
+Measured December 17, 2026 with the development checkout, PyTorch 2.15.0,
+float64, four CPU threads on an i7-13700K, and one RTX 4070 Ti under WSL2.
+Each time is a median of three pipelines after one warmup. Pipelines include
+dataset and complex construction, homology, operator construction, solving
+and result processing. Full CUDA runs can use the CPU eigensolver for 2–512
+rows. All 1,548 measured requests passed, including the CPU reference rows.
+The mixed workload's full CUDA pipeline was **35% shorter** than the
+pre-change implementation on the same inputs. Full CPU time rose by 3%.
 
-The default solver uses complete device solves for small matrices and range
-iteration for larger ones. Full spectra are faster on the standard workload;
-the default reduces CPU pipeline time by about **48%** on the larger-matrix
-workload. CUDA full-spectrum timings include the existing CPU eigensolver route
-for matrices of 2–512 rows; the default solver stays on the selected device.
+On a separate **one-million-row sparse graph** made of 100,000 disjoint
+ten-vertex paths, eight positive modes took **2.94 s on CUDA** and **34.93 s
+on CPU** per warm query. This excludes complex construction. All eight
+matched the analytic spectrum. Repeated identical components are especially
+favorable for the iterative solver.
 
-Reproduce the comparison from a checkout with [uv](https://docs.astral.sh/uv/):
+The Alpha presets retain tetrahedra so that dimension-two classes can die.
+The [benchmark report](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-12-17.md)
+includes a [CPU/CUDA timing chart](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/benchmarks-2026-12-17.png),
+repeat ranges, memory, analytic tests, graph scaling, molecular frames,
+and before/after comparisons. Reproduce a comparison from a checkout with
 
 ```bash
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-  uv run --extra benchmark python -m benchmark.compare --preset standard \
-  --threads 4 --warmups 1 --repeats 3 \
-  --output-dir benchmark-results/standard-comparison
+  uv run --locked --extra benchmark python -m benchmark.compare --preset standard \
+  --threads 4 --warmups 1 --repeats 3 --output-dir benchmark-results/standard
 ```
-
-Use `--preset quick` for the larger-matrix workload above. Results include raw
-requests, repeat ranges, solver quality, and hardware/source provenance under
-`benchmark-results/`. See the [measurement notes](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-10-07.md)
-for the workload breakdown and optimization results, or
-[technical notes](https://github.com/Sylverity/petls-pytorch/blob/main/docs/technical-notes.md#benchmarks) for other benchmark commands.
 
 ## Install
 
@@ -77,8 +77,8 @@ Install the published release from PyPI:
 pip install --upgrade petls-pytorch
 ```
 
-This README documents **1.2.0**. For development, or to run the included
-examples and benchmarks, install a repository checkout:
+The multiscale API and precision changes require **petls-pytorch 1.3.0** or
+later. To use a checkout containing these changes, install from source.
 
 ```bash
 git clone https://github.com/Sylverity/petls-pytorch.git
@@ -86,7 +86,7 @@ cd petls-pytorch
 python -m pip install -e .
 ```
 
-The current development branch requires CPython 3.11–3.14.
+Version 1.3.0 requires CPython 3.11–3.14.
 Release 1.2.0 supported Python 3.10; the minimum was raised to use Pillow 13
 security fixes throughout the optional analysis, benchmark, and development dependencies.
 For GPU execution, install the CUDA-enabled
@@ -148,6 +148,31 @@ existing spectral path and infer Betti counts from numerical Laplacian nullity.
 Harmonic localization requires simplex mappings: these are retained by `Alpha`,
 `Rips`, and `dFlag`, but not by `PersistentSheafLaplacian`.
 
+## Measure an entire filtration
+
+```python
+# Continue with the weighted square above.
+signature = alpha.multiscale_signature(
+    scales=[0.0, 0.1, 0.4], dimensions=[0, 1], pairing="all", positive_modes=3
+)
+print(signature.surface("betti")[:, :, 1])  # β₁ by start and end scale
+features = signature.to_torch()["positive_eigenvalues"]
+valid = features.isfinite()
+signature.to_csv("square.csv")
+```
+
+Use ordinary scales for a curve, successive pairs for adjacent scales, or all
+pairs for a persistent surface. For just Betti numbers pass
+`spectral_mode="none"`. Missing modes and unknown counts are NaN in exported
+arrays. See the [multiscale tutorial](https://github.com/Sylverity/petls-pytorch/blob/main/docs/multiscale.md)
+for frame-by-frame trajectories, graph analysis, localization and validation.
+
+**Choosing dimensions matters.** To measure cavities in three-dimensional
+point clouds, use `Alpha(max_dim=3, ...)` and query dimension 2. Setting
+`max_dim=2` drops tetrahedra, leaving their bounding surfaces unfilled.
+Rips retains one extra dimension automatically. For larger Rips inputs
+supply a finite distance threshold and check `Rips.estimate_construction(n)`.
+
 ## From a crystal to an interpretable signature
 
 ![Weighted-Alpha filtration of a 160-molecule theobromine crystal](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/theobromine-crystal-topology.gif)
@@ -175,14 +200,18 @@ energetics calculation.
 ## Numerical behavior
 
 - CPU is the default; select `"cuda"` explicitly or use `"auto"`.
-- `float32` and `float64` are supported; `Alpha` defaults to `float64` with or
-  without weights. The partial positive-mode solver always computes in `float64`.
+- All constructors now default to `float64`. Explicit `float32` uses a wider
+  default zero tolerance. The partial positive-mode solver computes in `float64`.
+- When a sparse solve cannot determine the whole kernel, `spectral_nullity`
+  is `None`. Without independent homology the Betti number is also unknown.
+  Look for `nullity_lower_bound` in the summary before interpreting counts.
 - Gudhi persistence is the authoritative homology source for Gudhi-backed
   complexes, while numerical nullity and spectral diagnostics are reported
   separately.
 - Gudhi homology uses coefficients modulo 11; the Laplacian uses real coefficients.
-  Modular Betti counts never select or discard real positive modes. Results
-  expose both fields and report their agreement separately from solver quality.
+  The positive-mode solver selects values from the real operator. Full float32
+  summaries flag disagreement with homology and withhold the gap until checked
+  at higher precision.
 - `harmonic_participation()` localizes the harmonic space using projector-diagonal
   scores, invariant to rotations of a complete harmonic basis. Each simplex's
   score is shared equally among its vertices; the total equals the number of
@@ -211,7 +240,7 @@ energetics calculation.
   available. Small complete solves still compare numerical nullity to homology.
 - `spectra()` and `eigenpairs()` retain their configured solver behavior; the
   default `eigvalsh` route computes a complete spectrum. Use
-  `spectral_mode="full"` for the previous summary path; boundary-only complexes
+  `spectral_mode="full"` to check the kernel boundary with eigenpairs; boundary-only complexes
   also use that path. Its legacy sparse ordinary solver uses SciPy on CPU.
 - Harmonic localization uses a complete solve within the dense limits by default.
   Oversized ordinary localization can use a sparse solve with truncated output;

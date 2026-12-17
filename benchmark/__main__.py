@@ -9,6 +9,8 @@ Usage:
 Presets:
     quick      : Small datasets for CI/smoke testing (< 1 min)
     standard   : Representative CPU/GPU comparison workload
+    persistent : Two persistent 1-Laplacians on a 1,500-point torus
+    large      : Final 2-Laplacian on a 900-point torus
     stress     : Large GPU stress test, may take a long time
     intensive  : Very large GPU stress test (~30+ min)
     extreme    : Push hardware to its limits (> 1 hour)
@@ -30,14 +32,16 @@ PRESETS = {
                 "dataset_name": "torus",
                 "n_points": 500,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 8,
             },
             {
                 "dataset_name": "sphere",
                 "n_points": 300,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 8,
             },
         ],
@@ -49,7 +53,8 @@ PRESETS = {
                 "dataset_name": "torus",
                 "n_points": 300,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 6,
                 "include_final_request": False,
             },
@@ -57,7 +62,8 @@ PRESETS = {
                 "dataset_name": "sphere",
                 "n_points": 250,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 6,
                 "include_final_request": False,
             },
@@ -65,7 +71,8 @@ PRESETS = {
                 "dataset_name": "swiss_roll",
                 "n_points": 300,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 6,
                 "include_final_request": False,
             },
@@ -73,7 +80,8 @@ PRESETS = {
                 "dataset_name": "klein_bottle",
                 "n_points": 250,
                 "complex_type": "alpha",
-                "max_dim": 2,
+                "max_dim": 3,
+                "dims": [0, 1, 2],
                 "num_filtrations": 6,
                 "include_final_request": False,
             },
@@ -84,6 +92,33 @@ PRESETS = {
                 "max_dim": 2,
                 "num_filtrations": 6,
                 "rips_threshold_quantile": 0.12,
+            },
+        ],
+    },
+    "persistent": {
+        "name": "persistent_alpha",
+        "configs": [
+            {
+                "dataset_name": "torus",
+                "n_points": 1500,
+                "complex_type": "alpha",
+                "max_dim": 3,
+                "dims": [1],
+                "filtration_pairs": [(0.05, 0.0625), (0.25, 0.30)],
+            },
+        ],
+    },
+    "large": {
+        "name": "large_alpha",
+        "configs": [
+            {
+                "dataset_name": "torus",
+                "n_points": 900,
+                "complex_type": "alpha",
+                "max_dim": 3,
+                "dims": [2],
+                "filtration_mode": "final",
+                "num_filtrations": 1,
             },
         ],
     },
@@ -240,7 +275,7 @@ Examples:
     parser.add_argument(
         "--filtration_mode",
         type=str,
-        choices=["quantile", "log", "early"],
+        choices=["quantile", "log", "early", "final"],
         default="quantile",
         help="Filtration sampling strategy",
     )

@@ -28,7 +28,7 @@ def get_small_complex():
     d2 = np.array([[1], [1], [-1]], dtype=np.float32)
     boundaries = [d1, d2]
     filtrations = [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [5.0]]
-    return Complex(boundaries=boundaries, filtrations=filtrations)
+    return Complex(boundaries=boundaries, filtrations=filtrations, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------

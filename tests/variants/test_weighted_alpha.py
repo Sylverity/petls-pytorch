@@ -473,7 +473,8 @@ def test_sparse_summary_never_reports_gap_when_arpack_misses_null_modes(monkeypa
     summary = complex_.topology_summary(dimensions=(0,), a=0.0, b=0.0, spectral_mode="full")
 
     assert summary["betti"][0] == 17
-    assert summary["spectral_nullity"][0] == 7
+    assert summary["spectral_nullity"][0] is None
+    assert summary["nullity_lower_bound"][0] == 0  # Deliberately invalid eigenvectors
     assert summary["least_nonzero_eigenvalue"][0] is None
     assert summary["calculation_status"][0] == "spectral_nullity_mismatch"
     assert summary["spectrum_solver"][0] == "arpack"

@@ -19,16 +19,18 @@ import torch
 # Device iterations have substantial launch/synchronization overhead on small
 # matrices. Crossovers measured by benchmark.compare on the standard workload;
 # larger matrices and tight allocation budgets retain the range iteration.
-_SMALL_COMPLETE_MAX_ROWS = {"cpu": 1536, "cuda": 2560}
+_SMALL_COMPLETE_MAX_ROWS = {"cpu": 1792, "cuda": 3328}
 
 
 def _tensor(matrix, device, dtype):
-    coo = matrix.tocoo()
-    return torch.sparse_coo_tensor(
-        torch.as_tensor(np.stack((coo.row, coo.col)), device=device),
-        torch.as_tensor(coo.data, device=device, dtype=dtype),
-        coo.shape,
-    ).coalesce()
+    csr = matrix.tocsr()
+    csr.sort_indices()
+    return torch.sparse_csr_tensor(
+        torch.as_tensor(csr.indptr, device=device),
+        torch.as_tensor(csr.indices, device=device),
+        torch.as_tensor(csr.data, device=device, dtype=dtype),
+        size=csr.shape,
+    )
 
 
 @dataclass
@@ -40,7 +42,9 @@ class LaplacianOperator:
     schur_rows: int
 
     def __post_init__(self):
-        self.cross_t = self.cross.transpose(0, 1).coalesce() if self.cross is not None else None
+        self.cross_t = (
+            self.cross.transpose(0, 1).to_sparse_csr() if self.cross is not None else None
+        )
 
     def __call__(self, vectors):
         result = torch.sparse.mm(self.base, vectors)
@@ -57,16 +61,12 @@ def build_operator(complex_, dim, a, b):
     rows = complex_._laplacian_rows(dim, a)
     base = sp.csr_matrix((rows, rows), dtype=np.float64)
     if rows and dim > 0:
-        boundary = complex_._to_scipy_sparse(
-            complex_.filtered_boundaries[dim].submatrix_at_filtration(a)
-        )
+        boundary = complex_._scipy_boundary(dim, a)
         base = base + boundary.T @ boundary
     cross = inverse = None
     schur_rows = 0
     if rows and dim + 1 < len(complex_.filtered_boundaries):
-        boundary = complex_._to_scipy_sparse(
-            complex_.filtered_boundaries[dim + 1].submatrix_at_filtration(b)
-        )
+        boundary = complex_._scipy_boundary(dim + 1, b)
         gram = (boundary @ boundary.T).tocsr()
         base = base + gram[:rows, :rows]
         if gram.shape[0] > rows:
@@ -100,7 +100,7 @@ def build_operator(complex_, dim, a, b):
     base = base.tocsr()
     scale = max(1.0, float(np.asarray(abs(base).sum(axis=1)).max(initial=0)))
     return LaplacianOperator(
-        _tensor(base, complex_.device, torch.float64).to_sparse_csr(),
+        _tensor(base, complex_.device, torch.float64),
         cross,
         inverse,
         scale,
@@ -278,7 +278,10 @@ def positive_modes(complex_, dim, a, b, count=8, max_iterations=1000, relative_t
     elif dense:
         if budget is not None and rows * rows * 8 * 8 > budget:
             raise LaplacianSizeError("Small complete solve exceeds allocation budget")
-        matrix = op(torch.eye(rows, device=complex_.device, dtype=torch.float64))
+        # Applying a sparse operator to an identity wastes O(nnz * rows).
+        matrix = op.base.to_dense()
+        if op.cross is not None:
+            matrix -= torch.sparse.mm(op.cross_t, op.inverse @ op.cross.to_dense())
         all_values, all_vectors = torch.linalg.eigh((matrix + matrix.T) * 0.5)
         # Use the complete real spectrum for a count-independent zero test.
         zero_tolerance = complex_._zero_tolerance(all_values.cpu().numpy())

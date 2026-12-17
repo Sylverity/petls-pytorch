@@ -9,11 +9,13 @@ computations to :class:`petls_pytorch.core.complex.Complex`.
 
 from __future__ import annotations
 
+from math import comb
+
 import numpy as np
 import torch
 
-from petls_pytorch.core.complex import Complex
-from petls_pytorch.utils.simplex_tree import simplex_tree_boundaries_filtrations
+from petls_pytorch._config import resolve_dtype
+from petls_pytorch.core.complex import Complex, LaplacianSizeError
 
 
 def _read_lower_distance_matrix(path: str) -> np.ndarray:
@@ -58,32 +60,39 @@ def _read_lower_distance_matrix(path: str) -> np.ndarray:
     return dist
 
 
-def _pad_to_max_dim(
-    boundaries: list,
-    filtrations: list[list[float]],
-    max_dim: int,
-) -> tuple[list, list[list[float]]]:
-    """Pad boundaries and filtrations through the requested analysis dimension.
+def _check_size(count, limit):
+    if limit is not None and count > limit:
+        raise LaplacianSizeError(
+            f"Rips construction would exceed max_simplices={limit:,} "
+            f"(at least {count:,} simplices including support dimension). "
+            "Reduce threshold or max_dim, or explicitly increase max_simplices."
+        )
 
-    Rips may retain one additional simplex dimension internally so the
-    top-dimensional Laplacian includes its up term. Padding still guarantees
-    that every public dimension through ``max_dim`` has a boundary slot.
-    """
-    # Pad filtrations up to max_dim
-    while len(filtrations) <= max_dim:
-        filtrations.append([])
 
-    # Pad boundaries up to max_dim
-    while len(boundaries) < max_dim:
-        if len(boundaries) == 0:
-            # d_1 with no edges: shape (n_vertices, 0)
-            n_vertices = len(filtrations[0])
-            boundaries.append(np.zeros((n_vertices, 0), dtype=np.float64))
-        else:
-            prev_n_cols = boundaries[-1].shape[1]
-            boundaries.append(np.zeros((prev_n_cols, 0), dtype=np.float64))
+def _guard_expansion(tree, build_dim: int, limit: int) -> None:
+    """Count cliques only when a cheap complete-graph bound is too large."""
+    count = tree.num_simplices()
+    _check_size(count, limit)
+    if build_dim <= 1:
+        return
+    forward: dict[int, set[int]] = {}
+    for edge, _ in tree.get_skeleton(1):
+        if len(edge) == 2:
+            forward.setdefault(edge[0], set()).add(edge[1])
 
-    return boundaries, filtrations
+    def count_extensions(candidates, dim):
+        nonlocal count
+        count += len(candidates)
+        _check_size(count, limit)
+        if dim < build_dim:
+            for vertex in candidates:
+                if vertex in forward:
+                    count_extensions(candidates & forward[vertex], dim + 1)
+
+    for neighbors in forward.values():
+        for v in neighbors:
+            if v in forward:
+                count_extensions(neighbors & forward[v], 2)
 
 
 class Rips(Complex):
@@ -105,6 +114,9 @@ class Rips(Complex):
         internally to compute its up-Laplacian.
     threshold : float, optional
         Max edge length. If ``None``, uses infinity.
+    max_simplices : int or None
+        Construction cap including the hidden support dimension. Pass None
+        to disable it independently of the dense matrix limits.
     device : torch.device, optional
         Override global compute device.
 
@@ -116,6 +128,24 @@ class Rips(Complex):
         If ``gudhi`` is not installed.
     """
 
+    @staticmethod
+    def estimate_construction(n_points: int, max_dim: int = 3, dtype=None) -> dict[str, int]:
+        """Upper bounds before construction, exact for a complete Rips graph.
+
+        Includes the extra dimension for the up term. Boundary storage counts
+        COO indices and coefficients only, excluding the tree and working memory.
+        """
+        if n_points < 0 or max_dim < 0:
+            raise ValueError("n_points and max_dim must be non-negative")
+        counts = [comb(n_points, k) for k in range(1, min(n_points, max_dim + 2) + 1)]
+        nonzeros = sum(k * count for k, count in enumerate(counts, 1) if k > 1)
+        return {
+            "simplices": sum(counts),
+            "boundary_nonzeros": nonzeros,
+            "boundary_coo_bytes": nonzeros
+            * (16 + torch.empty((), dtype=resolve_dtype(dtype)).element_size()),
+        }
+
     def __init__(
         self,
         filename: str | None = None,
@@ -126,11 +156,12 @@ class Rips(Complex):
         device: torch.device | str | None = None,
         dtype: torch.dtype | str | None = None,
         zero_atol: float = 1e-8,
-        zero_rtol: float = 1e-7,
+        zero_rtol: float | None = None,
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
         eigs_algorithm: str = "eigvalsh",
+        max_simplices: int | None = 2_000_000,
     ):
         try:
             import gudhi
@@ -157,6 +188,39 @@ class Rips(Complex):
 
         max_edge_length = float("inf") if threshold is None else threshold
 
+        if max_simplices is not None and (type(max_simplices) is not int or max_simplices < 1):
+            raise ValueError("max_simplices must be positive or None")
+        if points is None:
+            assert distances is not None
+            n = len(distances)
+        else:
+            n = len(points)
+        build_dim = max_dim + 1
+        upper = self.estimate_construction(n, max_dim, dtype)["simplices"]
+        if np.isnan(max_edge_length):
+            raise ValueError("threshold must not be NaN")
+        if np.isposinf(max_edge_length):
+            _check_size(upper, max_simplices)
+        elif max_simplices is not None and n + comb(n, 2) > max_simplices:
+            # Avoid building an oversized edge list even for a finite cutoff.
+            _check_size(n, max_simplices)
+            if points is not None:
+                from scipy.spatial import cKDTree
+
+                tree = cKDTree(points)
+                edges = (
+                    (tree.count_neighbors(tree, max(0, max_edge_length)) - n) // 2
+                    if max_edge_length >= 0
+                    else 0
+                )
+            else:
+                assert distances is not None
+                edges = sum(
+                    int(np.count_nonzero(row[:i] <= max_edge_length))
+                    for i, row in enumerate(distances)
+                )
+            _check_size(n + edges, max_simplices)
+
         if points is not None:
             rips = gudhi.RipsComplex(
                 points=np.asarray(points, dtype=np.float64),
@@ -171,17 +235,18 @@ class Rips(Complex):
         # PETLS interprets max_dim as the largest Laplacian dimension to
         # query. Computing L_dim needs boundary d_{dim+1}, so build one
         # simplex dimension higher when it exists.
-        build_dim = max_dim + 1
-        simplex_tree = rips.create_simplex_tree(max_dimension=build_dim)
-
-        boundaries, filtrations = simplex_tree_boundaries_filtrations(
-            simplex_tree, sign_convention="python"
-        )
-        boundaries, filtrations = _pad_to_max_dim(boundaries, filtrations, max_dim)
-
+        if max_simplices is not None and upper > max_simplices:
+            simplex_tree = rips.create_simplex_tree(max_dimension=1)
+            _guard_expansion(simplex_tree, build_dim, max_simplices)
+            if build_dim > 1:
+                simplex_tree.expansion(build_dim)
+        else:
+            simplex_tree = rips.create_simplex_tree(max_dimension=build_dim)
+        self.simplex_count = simplex_tree.num_simplices()
+        self.simplex_count_upper_bound = upper
+        self.max_simplices = max_simplices
         super().__init__(
-            boundaries=boundaries,
-            filtrations=filtrations,
+            _minimum_dimension=max_dim,
             simplex_tree=simplex_tree,
             device=device,
             dtype=dtype,

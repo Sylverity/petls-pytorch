@@ -5,7 +5,7 @@ from typing import cast
 import torch
 
 DEFAULT_DEVICE = torch.device("cpu")
-DEFAULT_DTYPE = torch.float32
+DEFAULT_DTYPE = torch.float64
 
 
 def resolve_device(device: str | torch.device | None) -> torch.device:

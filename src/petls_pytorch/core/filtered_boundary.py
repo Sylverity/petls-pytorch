@@ -14,6 +14,7 @@ Key design decisions:
 from __future__ import annotations
 
 import torch
+from collections import OrderedDict
 from typing import cast
 
 from petls_pytorch._config import DEFAULT_DEVICE
@@ -65,7 +66,9 @@ class FilteredBoundaryMatrix:
         self._coalesced_matrix = (
             self.matrix.coalesce() if self.matrix.layout == torch.sparse_coo else self.matrix
         )
-        self._submatrix_cache: dict[tuple[float, bool], torch.Tensor] = {}
+        self._submatrix_cache: OrderedDict[tuple[int, int, bool], torch.Tensor] = OrderedDict()
+        self._cache_bytes = 0
+        self._cache_limit = 8 * 1024**2
         self._incidence_data: tuple[torch.Tensor, torch.Tensor] | bool | None = None
         self._cpu_mirror: FilteredBoundaryMatrix | None = None
 
@@ -109,10 +112,39 @@ class FilteredBoundaryMatrix:
 
         Returns -1 if no simplices exist at or before a.
         """
+        if self._cpu_mirror is not None:
+            return self._cpu_mirror.index_of_filtration(use_domain, a)
         filts = self.domain_filtrations if use_domain else self.range_filtrations
         # searchsorted(..., right=True) gives first index where filts[idx] > a
         idx = torch.searchsorted(filts, a, right=True).item()
         return int(idx) - 1
+
+    @staticmethod
+    def _storage_bytes(matrix: torch.Tensor) -> int:
+        # COO uses two int64 indices, CSR has a row pointer and a column index.
+        if matrix.layout == torch.sparse_csr:
+            return (matrix.shape[0] + 1) * 8 + matrix._nnz() * (8 + matrix.element_size())
+        return matrix._nnz() * (16 + matrix.element_size())
+
+    def _remember(self, key, matrix: torch.Tensor) -> torch.Tensor:
+        size = self._storage_bytes(matrix)
+        if size > self._cache_limit:
+            return matrix
+        while self._submatrix_cache and (
+            len(self._submatrix_cache) >= 16 or self._cache_bytes + size > self._cache_limit
+        ):
+            _, old = self._submatrix_cache.popitem(last=False)
+            self._cache_bytes -= self._storage_bytes(old)
+        self._submatrix_cache[key] = matrix
+        self._cache_bytes += size
+        return matrix
+
+    def clear_cache(self) -> None:
+        """Release all cached submatrices, including the CPU mirror."""
+        self._submatrix_cache.clear()
+        self._cache_bytes = 0
+        if self._cpu_mirror is not None:
+            self._cpu_mirror.clear_cache()
 
     def submatrix_at_filtration(self, a: float, return_coo: bool = True) -> torch.Tensor:
         """
@@ -120,13 +152,13 @@ class FilteredBoundaryMatrix:
 
         Returns a sparse COO tensor on the same device.
         """
-        cache_key = (float(a), return_coo)
-        cached = self._submatrix_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
         col_idx = self.index_of_filtration(use_domain=True, a=a)
         row_idx = self.index_of_filtration(use_domain=False, a=a)
+        cache_key = (row_idx, col_idx, return_coo)
+        cached = self._submatrix_cache.get(cache_key)
+        if cached is not None:
+            self._submatrix_cache.move_to_end(cache_key)
+            return cached
 
         if col_idx < 0 or row_idx < 0:
             # Empty submatrix
@@ -136,8 +168,7 @@ class FilteredBoundaryMatrix:
                 size=(max(0, row_idx + 1), max(0, col_idx + 1)),
             )
             result = empty if return_coo else empty.to_sparse_csr()
-            self._submatrix_cache[cache_key] = result
-            return result
+            return self._remember(cache_key, result)
 
         n_rows = row_idx + 1
         n_cols = col_idx + 1
@@ -166,9 +197,7 @@ class FilteredBoundaryMatrix:
         if not return_coo:
             submatrix = submatrix.to_sparse_csr()
 
-        result = submatrix
-        self._submatrix_cache[cache_key] = result
-        return result
+        return self._remember(cache_key, submatrix)
 
     def incidence_laplacian(
         self,

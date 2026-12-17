@@ -89,7 +89,7 @@ class Alpha(Complex):
         device: torch.device | str | None = "cpu",
         dtype: torch.dtype | str | None = torch.float64,
         zero_atol: float = 1e-8,
-        zero_rtol: float = 1e-7,
+        zero_rtol: float | None = None,
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",

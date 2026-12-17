@@ -67,14 +67,18 @@ class Complex:
         simplex_tree=None,
         eigs_algorithm: str | Callable = "eigvalsh",
         zero_atol: float = 1e-8,
-        zero_rtol: float = 1e-7,
+        zero_rtol: float | None = None,
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
         boundary_sign_convention: str = "python",
+        _minimum_dimension: int = 0,
     ):
         self.device = resolve_device(device)
         self.dtype = resolve_dtype(dtype)
+        if zero_rtol is None:
+            # Single precision roundoff can exceed the historical 1e-7 threshold.
+            zero_rtol = max(1e-7, 8 * torch.finfo(self.dtype).eps)
         if zero_atol < 0 or zero_rtol < 0:
             raise ValueError("zero_atol and zero_rtol must be non-negative")
         if max_matrix_rows is not None and max_matrix_rows < 1:
@@ -124,6 +128,7 @@ class Complex:
                 simplex_tree,
                 sign_convention=boundary_sign_convention,
                 return_simplices=True,
+                minimum_dimension=_minimum_dimension,
             )
             extracted_boundaries, extracted_filtrations, simplices = extracted
             if boundaries is None:
@@ -388,6 +393,25 @@ class Complex:
             (values, (indices[0], indices[1])), shape=tuple(coo.shape)
         ).tocsr()
 
+    def clear_cache(self) -> None:
+        """Release retained filtration slices without invalidating the topology."""
+        for fbm in self.filtered_boundaries:
+            fbm.clear_cache()
+
+    @property
+    def cached_submatrix_bytes(self) -> int:
+        """Tensor payload bytes in all filtration slice caches, including mirrors."""
+        return sum(
+            f._cache_bytes
+            for b in self.filtered_boundaries
+            for f in (b, b.cpu_mirror)
+            if f is not None
+        )
+
+    def _scipy_boundary(self, dim, scale):
+        fbm = self.filtered_boundaries[dim]
+        return self._to_scipy_sparse((fbm.cpu_mirror or fbm).submatrix_at_filtration(scale))
+
     def get_L_sparse(self, dim: int, scale: float):
         """Construct an ordinary Hodge Laplacian directly as SciPy CSR.
 
@@ -404,12 +428,10 @@ class Complex:
         if rows == 0 or dim > self.top_dim or dim >= len(self.filtered_boundaries):
             return result
         if dim > 0:
-            boundary = self.filtered_boundaries[dim].submatrix_at_filtration(scale)
-            boundary_scipy = self._to_scipy_sparse(boundary)
+            boundary_scipy = self._scipy_boundary(dim, scale)
             result = result + boundary_scipy.T @ boundary_scipy
         if dim + 1 < len(self.filtered_boundaries):
-            coboundary = self.filtered_boundaries[dim + 1].submatrix_at_filtration(scale)
-            coboundary_scipy = self._to_scipy_sparse(coboundary)
+            coboundary_scipy = self._scipy_boundary(dim + 1, scale)
             result = result + coboundary_scipy @ coboundary_scipy.T
         return result.tocsr()
 
@@ -487,7 +509,7 @@ class Complex:
         self,
         laplacian,
         requested: int,
-        known_betti: int,
+        known_betti: int | None,
     ) -> _SparseEigenpairsResult | None:
         """Recover a repeated Hodge kernel with block LOBPCG.
 
@@ -501,8 +523,7 @@ class Complex:
 
         rows = laplacian.shape[0]
         if (
-            known_betti < 1
-            or requested <= known_betti
+            (known_betti is not None and (known_betti < 1 or requested <= known_betti))
             or requested > _SPARSE_BLOCK_MAX_EIGENVALUES
             or 5 * requested >= rows
         ):
@@ -598,6 +619,7 @@ class Complex:
         num_eigenvalues: int | None = None,
         augment_for_betti: bool = True,
         eigenvalue_order: str | None = None,
+        recover_kernel: bool = False,
     ) -> _SparseEigenpairsResult:
         from petls_pytorch.core.eigenvalues import (
             EIGENVALUE_ORDERS,
@@ -665,9 +687,14 @@ class Complex:
             vectors = np.zeros((rows, len(selected)), dtype=np.float64)
             vectors[selected, np.arange(len(selected))] = 1.0
             values = values[selected]
-        elif rows <= 256 and (
-            requested == rows
-            or (which in {"SM", "SA"} and known_betti is not None and known_betti > 1)
+        elif (
+            rows <= 256
+            and self.estimate_laplacian(dim, scale)["within_dense_limits"]
+            and (
+                (recover_kernel and known_betti is None)
+                or requested == rows
+                or (which in {"SM", "SA"} and known_betti is not None and known_betti > 1)
+            )
         ):
             # A bounded complete solve is deterministic for small repeated
             # kernels and avoids SciPy LOBPCG's own implicit dense fallback
@@ -682,6 +709,24 @@ class Complex:
             requested = min(requested, rows - 1)
             block_result = None
             block_failure: str | None = None
+            if recover_kernel and known_betti is None:
+                # Boundary-only summaries have no modular count to size the
+                # block. Grow it until a positive mode brackets the kernel.
+                limit = min(_SPARSE_BLOCK_MAX_EIGENVALUES, (rows - 1) // 5)
+                if self.max_matrix_bytes is not None:
+                    limit = min(limit, self.max_matrix_bytes // (rows * 8 * 16))
+                width = min(limit, requested)
+                while width:
+                    try:
+                        candidate = self._block_lowest_eigenpairs(laplacian, width, None)
+                    except (MemoryError, RuntimeError, ValueError, np.linalg.LinAlgError):
+                        break
+                    if candidate is None:
+                        break
+                    block_result = candidate
+                    if candidate.diagnostics["kernel_complete"] or width == limit:
+                        break
+                    width = min(limit, 2 * width)
             if which in {"SM", "SA"} and known_betti is not None:
                 try:
                     block_result = self._block_lowest_eigenpairs(
@@ -1145,6 +1190,37 @@ class Complex:
             self, dim, a, a if b is None else b, positive_modes, max_iterations, relative_tolerance
         )
 
+    def multiscale_signature(
+        self,
+        scales,
+        dimensions=None,
+        *,
+        pairing="ordinary",
+        positive_modes=8,
+        include_participation=False,
+        spectral_mode="partial",
+        **solver_options,
+    ):
+        """Sample Betti numbers and positive spectra on a strictly increasing grid.
+
+        Choose ordinary scales, successive intervals (including the final
+        ordinary query), or all ordered pairs a <= b. Pass spectral_mode="none"
+        for a fast Betti-only curve on a Gudhi-backed complex. Other solver
+        options are passed to topology_summary.
+        """
+        from petls_pytorch.core.signature import signature
+
+        return signature(
+            self,
+            scales,
+            dimensions,
+            pairing,
+            positive_modes,
+            include_participation,
+            spectral_mode,
+            solver_options,
+        )
+
     def topology_summary(
         self,
         dimensions=None,
@@ -1164,10 +1240,14 @@ class Complex:
         Raw boundary-only complexes without homology also need that route.
         Per-mode quality is retained independently of the rest of the block.
         """
+        if type(positive_modes) is not int or not 1 <= positive_modes <= 128:
+            raise ValueError("positive_modes must be an integer between 1 and 128")
         if spectral_mode not in {"partial", "full"}:
             raise ValueError("spectral_mode must be 'partial' or 'full'")
         if spectral_mode == "full" or self.simplex_tree is None:
-            return self._full_topology_summary(dimensions, a, b, on_oversize, smallest_eigenvalues)
+            return self._full_topology_summary(
+                dimensions, a, b, on_oversize, smallest_eigenvalues, positive_modes
+            )
         if b < a or smallest_eigenvalues < 0:
             raise ValueError("Require b >= a and smallest_eigenvalues >= 0")
         policy = self.on_oversize if on_oversize is None else on_oversize
@@ -1249,6 +1329,7 @@ class Complex:
         b: float = 0.0,
         on_oversize: str | None = None,
         smallest_eigenvalues: int = 10,
+        positive_modes: int = 8,
     ) -> dict[str, Any]:
         """Summarize Betti numbers and persistent-Laplacian spectral gaps.
 
@@ -1266,7 +1347,9 @@ class Complex:
         if dimensions is None:
             dimensions = range(self.top_dim + 1)
 
-        betti: dict[int, int] = {}
+        betti: dict[int, int | None] = {}
+        lower_bounds: dict[int, int] = {}
+        leading: dict[int, list[dict[str, Any]]] = {}
         spectral_nullity: dict[int, int | None] = {}
         homology_spectral_agreement: dict[int, bool | None] = {}
         least_nonzero: dict[int, float | None] = {}
@@ -1290,6 +1373,9 @@ class Complex:
             matrix_rows[dim] = estimate["rows"]
 
             authoritative = None
+            betti[dim] = None
+            betti_source[dim] = "unknown"
+            leading[dim] = []
             if self.simplex_tree is not None:
                 authoritative = self.persistent_betti(dim, a, b)
                 betti[dim] = authoritative
@@ -1320,6 +1406,7 @@ class Complex:
                         dim,
                         a,
                         eigenvalue_order="SM",
+                        recover_kernel=True,
                     )
                     eigenvalues = sparse_result.values
                     sparse_diagnostics = sparse_result.diagnostics
@@ -1331,11 +1418,49 @@ class Complex:
                         sparse_diagnostics["max_normalized_residual"]
                     )
                 else:
-                    eigenvalues = self.spectra(dim, a, b)
+                    if self._eigs_algorithm in ("eigvalsh", "sparse"):
+                        # A persistent summary needs the complete dense solve even
+                        # when ordinary queries are configured for sparse output.
+                        # Audit the transition out of the kernel on the actual
+                        # matrix. A modular count alone cannot certify a real gap.
+                        matrix = self.get_L(dim, a, b)
+                        ev, basis = self._solve_eigenpairs(matrix)
+                        eigenvalues = ev.detach().cpu().numpy()
+                        tol = self._zero_tolerance(eigenvalues)
+                        k = int(np.count_nonzero(np.abs(eigenvalues) <= tol))
+                        indices = sorted({i for i in (0, k - 1, k) if 0 <= i < len(ev)})
+                        probe = basis[:, indices]
+                        residual = torch.linalg.vector_norm(
+                            matrix @ probe - probe * ev[indices], dim=0
+                        )
+                        scale = float(np.abs(eigenvalues).max(initial=0.0))
+                        error = float(residual.max()) if indices else 0.0
+                        gram = probe.T @ probe
+                        orthogonal = torch.allclose(
+                            gram,
+                            torch.eye(len(indices), device=gram.device, dtype=gram.dtype),
+                            atol=max(1e-8, 100 * torch.finfo(self.dtype).eps),
+                            rtol=0,
+                        )
+                        spectrum_max_residual[dim] = error / max(1.0, scale)
+                        spectrum_certified[dim] = bool(
+                            np.all(np.isfinite(eigenvalues))
+                            and orthogonal
+                            and np.all(eigenvalues >= -tol)
+                            and error <= max(tol, 100 * torch.finfo(self.dtype).eps * scale)
+                            and (
+                                self.dtype == torch.float64
+                                or authoritative is None
+                                or k == authoritative
+                            )
+                        )
+                        del matrix, ev, basis, probe
+                    else:
+                        eigenvalues = self.spectra(dim, a, b)
+                        spectrum_certified[dim] = False
+                        spectrum_max_residual[dim] = None
                     statuses[dim] = "complete"
                     spectrum_solver[dim] = "dense"
-                    spectrum_certified[dim] = None
-                    spectrum_max_residual[dim] = None
             except LaplacianSizeError:
                 if policy == "raise":
                     raise
@@ -1383,12 +1508,52 @@ class Complex:
                 least_nonzero[dim] = least
                 if authoritative is not None:
                     homology_spectral_agreement[dim] = nullity == authoritative
-                    spectrum_certified[dim] = True
+                if spectrum_certified[dim] is False and self._eigs_algorithm in (
+                    "eigvalsh",
+                    "sparse",
+                ):
+                    least_nonzero[dim] = None
+                    statuses[dim] = "dense_spectrum_unverified"
+                    if authoritative is None:
+                        spectral_nullity[dim] = None
             tolerances[dim] = tolerance
-            smallest[dim] = np.sort(values)[:smallest_eigenvalues].tolist()
+            ordered = np.sort(values)
+            smallest[dim] = ordered[:smallest_eigenvalues].tolist()
+            leading[dim] = (
+                [
+                    {
+                        "value": float(v),
+                        "quality": "complete" if sparse_diagnostics is None else "approximate",
+                    }
+                    for v in ordered[ordered > tolerance][:positive_modes]
+                ]
+                if spectrum_certified[dim]
+                else []
+            )
+            if sparse_diagnostics is not None:
+                exact = sparse_diagnostics.get("full_spectral_nullity")
+                if exact is not None:
+                    spectral_nullity[dim] = exact
+                elif not sparse_diagnostics["kernel_complete"]:
+                    # Preserve the recovered count separately. Never use a
+                    # truncated eigenvalue list as a total Betti number.
+                    spectral_nullity[dim] = None
+                    lower_bounds[dim] = (
+                        nullity
+                        if (
+                            sparse_diagnostics["residuals_pass"]
+                            and sparse_diagnostics["orthogonality_pass"]
+                        )
+                        else 0
+                    )
+            if sparse_diagnostics is None and len(values) != matrix_rows[dim]:
+                spectral_nullity[dim] = None
+                homology_spectral_agreement[dim] = None
+                least_nonzero[dim] = None
+                statuses[dim] = "incomplete_custom_spectrum"
             if authoritative is None:
-                betti[dim] = nullity
-                betti_source[dim] = "laplacian_nullity"
+                betti[dim] = spectral_nullity[dim]
+                betti_source[dim] = "laplacian_nullity" if betti[dim] is not None else "unknown"
 
         return {
             "filtration_a": float(a),
@@ -1400,6 +1565,8 @@ class Complex:
             "spectral_coeff_field": "real",
             "homology_spectral_agreement": homology_spectral_agreement,
             "spectral_nullity": spectral_nullity,
+            "nullity_lower_bound": lower_bounds,
+            "positive_modes": leading,
             "least_nonzero_eigenvalue": least_nonzero,
             "matrix_rows": matrix_rows,
             "zero_tolerance": tolerances,
@@ -1485,6 +1652,13 @@ class Complex:
         if feature_target is not None:
             harmonic_indices = harmonic_indices[:feature_target]
         complete = bool(kernel_complete and len(harmonic_indices) == numerical_nullity)
+        if (
+            self.dtype == torch.float32
+            and authoritative is not None
+            and full_nullity is not None
+            and full_nullity != authoritative
+        ):
+            complete = False
         calculation_status = "complete"
         if not complete:
             calculation_status = (

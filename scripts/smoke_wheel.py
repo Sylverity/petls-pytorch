@@ -32,6 +32,9 @@ def main() -> None:
     modes = alpha.positive_spectrum(1, 0.1)
     np.testing.assert_allclose([mode["value"] for mode in modes["positive_modes"]], [2, 2, 4])
     assert all(mode["quality"] == "certified" for mode in modes["positive_modes"])
+    curve = alpha.multiscale_signature([0.1, 0.4], dimensions=(1,))
+    np.testing.assert_equal(curve.betti, [[1], [0]])
+    np.testing.assert_allclose(curve.positive_eigenvalues[0, 0, :3], [2, 2, 4])
     participation = alpha.harmonic_participation(1, 0.1)
     assert participation["participation_complete"]
     np.testing.assert_allclose(participation["total_participation"], 1)
@@ -39,7 +42,7 @@ def main() -> None:
         [p["participation"] for p in participation["point_participation"]], [0.25] * 4
     )
     print(
-        f"Installed wheel {petls_pytorch.__version__} passed spectrum and participation smoke tests."
+        f"Installed wheel {petls_pytorch.__version__} passed spectrum, signature and participation checks."
     )
 
 

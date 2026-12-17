@@ -13,8 +13,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.sparse import coo_matrix
 
-from petls_pytorch.core.complex import Complex
+from petls_pytorch.core.complex import Complex, LaplacianSizeError
 
 
 @dataclass(frozen=True)
@@ -22,16 +23,13 @@ class _FlagData:
     """Parsed weighted directed graph with explicit edge presence."""
 
     vertex_weights: np.ndarray
-    edge_weights: np.ndarray
-    edge_present: np.ndarray
+    neighbors: list[dict[int, float]]
 
 
 def _read_flag_file(path: str) -> _FlagData:
     """Parse a weighted ``.flag`` file without conflating absent and zero edges.
 
-    ``edge_present`` records whether a directed edge appeared in the file;
-    ``edge_weights`` may therefore contain the default value ``0`` for absent
-    edges without changing the graph. All parsed weights must be finite.
+    Dictionary membership distinguishes missing edges from zero weights.
     """
     lines = []
     for raw_line in Path(path).read_text().splitlines():
@@ -56,11 +54,10 @@ def _read_flag_file(path: str) -> _FlagData:
     if not np.isfinite(vertex_weights).all():
         raise ValueError("Vertex weights in .flag file must be finite")
 
-    edge_weights = np.zeros((len(vertices), len(vertices)), dtype=np.float64)
-    edge_present = np.zeros((len(vertices), len(vertices)), dtype=bool)
+    neighbors: list[dict[int, float]] = [{} for _ in vertices]
 
     if len(lines) == 2:
-        return _FlagData(vertex_weights, edge_weights, edge_present)
+        return _FlagData(vertex_weights, neighbors)
     if not _is_dim_header(lines[2], 1):
         raise ValueError(".flag edge list must be preceded by a 'dim 1' header")
 
@@ -82,12 +79,11 @@ def _read_flag_file(path: str) -> _FlagData:
             raise ValueError(f".flag edge endpoint out of range on line {line_number}")
         if not np.isfinite(weight):
             raise ValueError(f".flag edge weight must be finite on line {line_number}")
-        if edge_present[src, dst]:
+        if dst in neighbors[src]:
             raise ValueError(f"Duplicate .flag edge declaration on line {line_number}")
-        edge_weights[src, dst] = weight
-        edge_present[src, dst] = True
+        neighbors[src][dst] = weight
 
-    return _FlagData(vertex_weights, edge_weights, edge_present)
+    return _FlagData(vertex_weights, neighbors)
 
 
 def _is_dim_header(line: str, dim: int) -> bool:
@@ -96,7 +92,7 @@ def _is_dim_header(line: str, dim: int) -> bool:
     return normalized == f"dim{dim}"
 
 
-def _enumerate_directed_simplices(graph: _FlagData, max_dim: int):
+def _enumerate_directed_simplices(graph: _FlagData, max_dim: int, max_simplices: int | None = None):
     """Enumerate all directed simplices in the graph.
 
     A *k*-simplex is an ordered tuple ``(v0, v1, ..., vk)`` such that a directed
@@ -112,7 +108,14 @@ def _enumerate_directed_simplices(graph: _FlagData, max_dim: int):
         the maximum of all constituent vertex weights and directed edge weights,
         which guarantees that every face appears no later than its cofaces.
     """
+    if max_dim < 0:
+        raise ValueError("max_dim must be non-negative")
+    if max_simplices is not None and (type(max_simplices) is not int or max_simplices < 1):
+        raise ValueError("max_simplices must be positive or None")
     n = len(graph.vertex_weights)
+    count = n
+    if max_simplices is not None and count > max_simplices:
+        raise LaplacianSizeError("dFlag vertex count exceeds max_simplices")
     simplices: list[list[tuple[int, ...]]] = [[] for _ in range(max_dim + 1)]
     filtrations: list[list[float]] = [[] for _ in range(max_dim + 1)]
 
@@ -123,20 +126,19 @@ def _enumerate_directed_simplices(graph: _FlagData, max_dim: int):
         simplices[0].append((v,))
         filtrations[0].append(vertex_filtrations[v])
 
-    out_neighbors = {
-        v: {
-            w: float(np.float32(graph.edge_weights[v, w]))
-            for w in range(n)
-            if v != w and graph.edge_present[v, w]
-        }
-        for v in range(n)
-    }
+    out_neighbors = [
+        {w: float(np.float32(weight)) for w, weight in edges.items()} for edges in graph.neighbors
+    ]
 
     def expand(simplex: tuple[int, ...], candidates: set[int], max_weight: float) -> None:
+        nonlocal count
         simplex_dim = len(simplex) - 1
         if simplex_dim > max_dim:
             return
         if simplex_dim > 0:
+            count += 1
+            if max_simplices is not None and count > max_simplices:
+                raise LaplacianSizeError(f"dFlag expansion exceeds max_simplices={max_simplices:,}")
             simplices[simplex_dim].append(simplex)
             filtrations[simplex_dim].append(max_weight)
         if simplex_dim == max_dim:
@@ -177,7 +179,7 @@ def _bruteforce_rank(simplex: tuple[int, ...], n_vertices: int) -> int:
 
 
 def _build_boundaries(simplices):
-    """Build dense boundary matrices from sorted simplex lists.
+    """Build sparse boundary matrices from sorted simplex lists.
 
     ``boundaries[d]`` is :math:`d_{d+1}` with shape
     ``(n_d, n_{d+1})``.
@@ -187,17 +189,19 @@ def _build_boundaries(simplices):
     for dim in range(1, max_dim + 1):
         n_rows = len(simplices[dim - 1])
         n_cols = len(simplices[dim])
-        B = np.zeros((n_rows, n_cols), dtype=np.float64)
+        rows, cols, values = [], [], []
         idx_map = {s: i for i, s in enumerate(simplices[dim - 1])}
 
         for j, simplex in enumerate(simplices[dim]):
             for i in range(dim + 1):
                 face = simplex[:i] + simplex[i + 1 :]
                 sign = 1 if i % 2 == 0 else -1
-                if face in idx_map:
-                    B[idx_map[face], j] = sign
-
-        boundaries.append(B)
+                rows.append(idx_map[face])
+                cols.append(j)
+                values.append(sign)
+        boundaries.append(
+            coo_matrix((values, (rows, cols)), shape=(n_rows, n_cols), dtype=np.float64)
+        )
     return boundaries
 
 
@@ -230,14 +234,17 @@ class dFlag(Complex):
         device: torch.device | str | None = None,
         dtype: torch.dtype | str | None = None,
         zero_atol: float = 1e-8,
-        zero_rtol: float = 1e-7,
+        zero_rtol: float | None = None,
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
         eigs_algorithm: str = "eigvalsh",
+        max_simplices: int | None = 2_000_000,
     ):
         graph = _read_flag_file(filename)
-        simplices, filtrations = _enumerate_directed_simplices(graph, max_dim)
+        simplices, filtrations = _enumerate_directed_simplices(graph, max_dim, max_simplices)
+        self.simplex_count = sum(map(len, simplices))
+        self.max_simplices = max_simplices
         boundaries = _build_boundaries(simplices)
 
         # Truncate to actual top dimension (highest dim with simplices),

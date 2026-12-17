@@ -36,9 +36,9 @@ def _bruteforce_directed_simplices(graph, max_dim: int):
             max_weight = max(float(np.float32(graph.vertex_weights[v])) for v in tup)
             for i in range(dim + 1):
                 for j in range(i + 1, dim + 1):
-                    if not graph.edge_present[tup[i], tup[j]]:
+                    if tup[j] not in graph.neighbors[tup[i]]:
                         break
-                    weight = graph.edge_weights[tup[i], tup[j]]
+                    weight = graph.neighbors[tup[i]][tup[j]]
                     max_weight = max(max_weight, float(np.float32(weight)))
                 else:
                     continue
@@ -76,14 +76,7 @@ def test_read_flag_file_parses_weighted_graph(tmp_path):
     graph = _read_flag_file(str(path))
 
     np.testing.assert_allclose(graph.vertex_weights, [0.5, 0.25, 0.75])
-    np.testing.assert_allclose(
-        graph.edge_weights,
-        [[0.0, 1.5, 0.0], [0.0, 0.0, 2.5], [0.0, 0.0, 0.0]],
-    )
-    np.testing.assert_array_equal(
-        graph.edge_present,
-        [[False, True, False], [False, False, True], [False, False, False]],
-    )
+    assert graph.neighbors == [{1: 1.5}, {2: 2.5}, {}]
 
 
 def test_read_flag_file_allows_vertex_only_graph(tmp_path):
@@ -93,7 +86,7 @@ def test_read_flag_file_allows_vertex_only_graph(tmp_path):
     graph = _read_flag_file(str(path))
 
     np.testing.assert_allclose(graph.vertex_weights, [1.0, 2.0, 3.0])
-    assert not graph.edge_present.any()
+    assert not any(graph.neighbors)
 
 
 def test_read_flag_file_rejects_bad_edge(tmp_path):
@@ -116,8 +109,10 @@ def test_clique_expansion_matches_bruteforce_enumeration():
     )
     graph = _FlagData(
         vertex_weights=np.diag(edge_weights),
-        edge_weights=edge_weights,
-        edge_present=(edge_weights > 0) & ~np.eye(edge_weights.shape[0], dtype=bool),
+        neighbors=[
+            {j: w for j, w in enumerate(row) if w > 0 and i != j}
+            for i, row in enumerate(edge_weights)
+        ],
     )
 
     expected_simplices, expected_filtrations = _bruteforce_directed_simplices(graph, 3)
@@ -144,8 +139,9 @@ def test_generated_flag_graphs_match_bruteforce(tmp_path, seed):
 
     graph = _read_flag_file(str(path))
     np.testing.assert_array_equal(graph.vertex_weights, vertex_weights)
-    np.testing.assert_array_equal(graph.edge_present, edge_present)
-    np.testing.assert_array_equal(graph.edge_weights[edge_present], edge_weights[edge_present])
+    assert graph.neighbors == [
+        {j: edge_weights[i, j] for j in range(size) if edge_present[i, j]} for i in range(size)
+    ]
     assert _enumerate_directed_simplices(graph, 3) == _bruteforce_directed_simplices(graph, 3)
 
 
@@ -161,10 +157,7 @@ def test_dflag_preserves_edge_presence_and_face_monotone_filtrations(tmp_path):
         """
     )
     sparse = _read_flag_file(str(sparse_path))
-    assert sparse.edge_present[0, 1]
-    assert sparse.edge_present[1, 2]
-    assert not sparse.edge_present[0, 2]
-    assert sparse.edge_weights[0, 2] == 0.0
+    assert sparse.neighbors == [{1: 0.0}, {2: -1.0}, {}]
 
     complex_ = dFlag(str(sparse_path), max_dim=1)
     edge_filtrations = dict(

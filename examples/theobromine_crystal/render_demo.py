@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import gemmi
 import matplotlib.animation as animation
@@ -42,7 +43,7 @@ class Molecule:
 
     @property
     def center(self) -> np.ndarray:
-        return np.mean(self.coordinates, axis=0)
+        return np.asarray(np.mean(self.coordinates, axis=0))
 
     @property
     def radius_of_gyration(self) -> float:
@@ -55,7 +56,10 @@ def cif_number(value: str) -> float:
 
 
 def molecule_kind(label: str, element: str) -> str:
-    number = int(re.search(r"\d+", label).group())
+    number_match = re.search(r"\d+", label)
+    if number_match is None:
+        raise ValueError(f"Missing atom number in {label!r}")
+    number = int(number_match.group())
     if element == "N" or (element == "C" and number >= 8) or (element == "O" and number >= 5):
         return "theobromine"
     return "dhba"
@@ -157,7 +161,7 @@ def build_supercell(path: Path, repeats: tuple[int, int, int]) -> tuple[list[Mol
             unit_cell_molecules.append(
                 Molecule(kind, elements[selected], cartesian(cell, molecule_fractional))
             )
-    molecules = []
+    molecules: list[Molecule] = []
     for i in range(repeats[0]):
         for j in range(repeats[1]):
             for k in range(repeats[2]):
@@ -198,18 +202,9 @@ def flatten_crystal(
     return np.asarray(elements), np.asarray(coordinates), bonds
 
 
-def betti_curve(intervals: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    if intervals.size == 0:
-        return np.zeros_like(scales, dtype=int)
-    return np.sum(
-        (intervals[:, 0, None] <= scales) & (intervals[:, 1, None] > scales),
-        axis=0,
-    )
-
-
 def choose_harmonic_feature(
     alpha: petls_pytorch.Alpha, points: np.ndarray, scale: float
-) -> list[dict[str, object]]:
+) -> list[dict[str, Any]]:
     """Choose a central harmonic 2-cycle with concentrated simplex support."""
     result = alpha.harmonic_features(dim=2, a=scale, coefficient_atol=0.015, max_features=24)
     cloud_center = np.mean(points, axis=0)
@@ -259,7 +254,7 @@ def rotation_matrix(angle: float) -> np.ndarray:
             [0, np.sin(tilt), np.cos(tilt)],
         ]
     )
-    return rotate_x @ rotate_z
+    return np.asarray(rotate_x @ rotate_z)
 
 
 def write_renderer_trajectory(
@@ -483,23 +478,14 @@ def render(
     # Begin after every weighted vertex has entered, so the story starts with
     # 160 separate molecular components rather than an empty complex.
     curve_scales = np.linspace(-4.80, 15.65, 220)
-    betti = {
-        dimension: betti_curve(alpha.persistence_intervals(dimension), curve_scales)
-        for dimension in (0, 1, 2)
-    }
+    curve = alpha.multiscale_signature(curve_scales, dimensions=(0, 1, 2), spectral_mode="none")
+    betti = {d: curve.betti[:, d] for d in curve.dimensions}
     spectrum_scales = np.linspace(-4.80, 15.65, 42)
-    spectral_gaps = {1: [], 2: []}
-    for scale in spectrum_scales:
-        summary = alpha.topology_summary(
-            dimensions=(1, 2), a=float(scale), b=float(scale), smallest_eigenvalues=2
-        )
-        for dimension in (1, 2):
-            gap = summary["least_nonzero_eigenvalue"][dimension]
-            spectral_gaps[dimension].append(np.nan if not gap else gap)
-    spectral_gaps = {dimension: np.asarray(values) for dimension, values in spectral_gaps.items()}
+    spectra = alpha.multiscale_signature(spectrum_scales, dimensions=(1, 2))
+    spectral_gaps = {d: spectra.spectral_gaps[:, j] for j, d in enumerate(spectra.dimensions)}
     harmonic = choose_harmonic_feature(alpha, points, HARMONIC_SCALE)
     harmonic_triangles = [
-        tuple(int(vertex) for vertex in item["simplex"])
+        (int(item["simplex"][0]), int(item["simplex"][1]), int(item["simplex"][2]))
         for item in harmonic
         if abs(float(item["coefficient"])) >= 0.08
     ]
@@ -632,12 +618,7 @@ def render(
         def update(frame: int):
             scale = float(scale_path[frame])
             crystal_image.set_data(np.asarray(Image.open(molecular_frames[frame]).convert("RGB")))
-            current_betti = {
-                dimension: int(
-                    betti_curve(alpha.persistence_intervals(dimension), np.asarray([scale]))[0]
-                )
-                for dimension in (0, 1, 2)
-            }
+            current_betti = alpha.betti_numbers_at(scale)
             betti_cursor.set_xdata([scale, scale])
             spectrum_cursor.set_xdata([scale, scale])
             scale_label.set_text(
