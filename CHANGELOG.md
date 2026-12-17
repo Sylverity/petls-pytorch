@@ -4,10 +4,9 @@
 
 ### Security
 
-- Update filelock to 4.2.1 and setuptools to 84.1.0 to resolve the current
-  dependency audit findings. All updated packages and actions meet the existing
-  14-day release cooldown.
-
+- Update the locked filelock version from 4.2.1 to 4.3.2 to address 30
+  Dependabot alerts affecting the PyTorch dependency tree.
+- Update setuptools to 84.2.1, which includes the security fixes in 84.1.0.
 - Require Pillow 13.0.0 or newer and update the lockfile to remove the vulnerable
   image codecs; require certifi 2026.10.19 or newer for release tooling to remove
   compromised emSign certificate authorities. These two updates were approved
@@ -17,14 +16,12 @@
 
 ### Changed
 
-- Refresh the locked PyTorch, certifi, pytest, pytest-benchmark, Ruff, mypy, and
-  setuptools versions. Update the pinned Python setup, uv setup, CodeQL, and
-  PyPI publishing actions.
+- Refresh locked dependencies including PyTorch, NumPy, SciPy, pandas, Matplotlib,
+  certifi, pytest, pytest-benchmark, Ruff, and mypy.
+- Use uv 0.13.12 in CI, security, and release workflows. Update the pinned
+  Python setup, uv setup, dependency review, CodeQL, and PyPI publishing actions.
 - Add generated weighted directed-graph tests for the dFlag parser and simplex
   enumeration, checked against the existing brute-force reference.
-
-- Update Matplotlib, Ruff, and pinned GitHub Actions; use uv 0.11.6 consistently
-  in CI, security, and release workflows to keep lockfile validation reproducible.
 
 - Raise the minimum Python version to 3.11 because patched Pillow 13 no longer
   supports Python 3.10. Python 3.11–3.14 remain supported.
