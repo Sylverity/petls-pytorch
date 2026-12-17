@@ -1,103 +1,96 @@
-"""Tests for store_L, store_spectra, store_spectra_summary, and time_to_csv."""
+"""Read back exported matrices, spectra, summaries and profile records."""
 
-from __future__ import annotations
-
-import os
+import csv
+from inspect import signature
 
 import numpy as np
+import pytest
+from scipy.io import mmread
 
-from petls_pytorch.core.complex import Complex
-
-
-def get_test_complex():
-    d1 = np.array([[-1, 0, -1], [1, -1, 0], [0, 1, 1]], dtype=np.float64)
-    d2 = np.array([[1], [1], [-1]], dtype=np.float64)
-    boundaries = [d1, d2]
-    filtrations = [[0, 1, 2], [3, 4, 5], [5]]
-    return Complex(boundaries=boundaries, filtrations=filtrations)
+from petls_pytorch import Alpha, Complex
 
 
-def test_store_L():
-    pl = get_test_complex()
-    prefix = "test_saved_matrix"
-    try:
-        pl.store_L(0, 0, 1, prefix)
-        assert os.path.exists(f"{prefix}.mtx")
-    finally:
-        if os.path.exists(f"{prefix}.mtx"):
-            os.remove(f"{prefix}.mtx")
+@pytest.fixture
+def square():
+    # The perimeter appears at 0.25 and the two triangles fill it at 0.5.
+    return Alpha(points=[[0, 0], [1, 0], [1, 1], [0, 1]])
 
 
-def test_store_spectra():
-    pl = get_test_complex()
-    spectra_list = pl.spectra()
-    prefix = "test_spectra"
-    try:
-        pl.store_spectra(spectra_list, prefix)
-        for dim in range(pl.top_dim + 1):
-            path = f"{prefix}_spectra_{dim}.txt"
-            assert os.path.exists(path)
-            with open(path) as fh:
-                lines = fh.readlines()
-            # Each line is a space-separated list of eigenvalues.
-            assert all("\t" not in line for line in lines)
-    finally:
-        for dim in range(pl.top_dim + 1):
-            path = f"{prefix}_spectra_{dim}.txt"
-            if os.path.exists(path):
-                os.remove(path)
+def test_store_L(square, tmp_path):
+    square.store_L(1, 0.3, 0.3, str(tmp_path / "square"))
+    # Older SciPy releases only return sparse matrices.
+    options = {"spmatrix": False} if "spmatrix" in signature(mmread).parameters else {}
+    saved = mmread(tmp_path / "square.mtx", **options).toarray()
+    np.testing.assert_allclose(saved, square.get_L(1, 0.3, 0.3).numpy())
+    np.testing.assert_allclose(np.linalg.eigvalsh(saved), [0, 2, 2, 4], atol=1e-10)
 
 
-def test_store_spectra_summary():
-    pl = get_test_complex()
-    spectra_list = pl.spectra()
-    prefix = "test_summary"
-    try:
-        pl.store_spectra_summary(spectra_list, prefix)
-        path = f"{prefix}_spectra_summary.txt"
-        assert os.path.exists(path)
-        with open(path) as fh:
-            lines = fh.readlines()
-        header = lines[0].strip().split("\t")
-        expected_header = ["a", "b"]
-        for d in range(pl.top_dim + 1):
-            expected_header.append(f"betti_{d}")
-        for d in range(pl.top_dim + 1):
-            expected_header.append(f"lambda_{d}")
-        assert header == expected_header
-        # One line per unique (a, b) pair.
-        unique_pairs = {(float(item[1]), float(item[2])) for item in spectra_list}
-        assert len(lines) == len(unique_pairs) + 1
-    finally:
-        path = f"{prefix}_spectra_summary.txt"
-        if os.path.exists(path):
-            os.remove(path)
+def test_store_spectra(square, tmp_path):
+    spectra = square.spectra()
+    square.store_spectra(spectra, str(tmp_path / "square"))
+    for dim in range(3):
+        lines = (tmp_path / f"square_spectra_{dim}.txt").read_text().splitlines()
+        expected = [values for d, a, b, values in spectra if d == dim]
+        for line, values in zip(lines, expected, strict=True):
+            assert "\t" not in line
+            np.testing.assert_allclose([float(x) for x in line.split()], values)
 
 
-def test_time_to_csv():
-    pl = get_test_complex()
-    pl.spectra(0, 1, 2)
-    pl.spectra(0, 2, 3)
-    pl.spectra(1, 2, 3)
+def test_store_spectra_summary(square, tmp_path):
+    pairs = [(0.3, 0.3), (0.3, 0.6), (0.6, 0.6)]
+    requests = [(d, a, b) for a, b in pairs for d in range(3)]
+    spectra = square.spectra(request_list=requests)
+    square.store_spectra_summary(spectra, str(tmp_path / "square"))
+    with (tmp_path / "square_spectra_summary.txt").open() as stream:
+        reader = csv.reader(stream, delimiter="\t")
+        assert next(reader) == [
+            "a",
+            "b",
+            "betti_0",
+            "betti_1",
+            "betti_2",
+            "lambda_0",
+            "lambda_1",
+            "lambda_2",
+        ]
+        rows = [[float(value) for value in row] for row in reader]
+    np.testing.assert_allclose(
+        rows,
+        [
+            [0.3, 0.3, 1, 1, 0, 2, 2, 0],
+            [0.3, 0.6, 1, 0, 0, 2, 2, 0],
+            [0.6, 0.6, 1, 0, 0, 2, 2, 2],
+        ],
+        atol=1e-10,
+    )
 
-    filename = "test_profile.csv"
-    try:
-        pl.time_to_csv(filename)
-        assert os.path.exists(filename)
-    finally:
-        if os.path.exists(filename):
-            os.remove(filename)
+
+def test_time_to_csv(square, tmp_path):
+    requests = [(0, 0.3, 0.3), (1, 0.3, 0.3), (1, 0.3, 0.6)]
+    square.spectra(request_list=requests)
+    path = tmp_path / "profile.csv"
+    square.time_to_csv(str(path))
+    with path.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [
+        (int(r["dim"]), float(r["filtration_a"]), float(r["filtration_b"])) for r in rows
+    ] == requests
+    assert [int(r["betti"]) for r in rows] == [1, 1, 0]
+    for row in rows:
+        assert float(row["lambda"]) == pytest.approx(2)
+        for key in ("duration_all", "duration_L", "duration_eigs"):
+            assert float(row[key]) >= 0
 
 
 def test_time_to_csv_vertex_only_complex(tmp_path):
     pl = Complex(boundaries=[], filtrations=[[0.0, 1.0, 2.0]])
-    eigs = pl.spectra(0, 2.0, 2.0)
-
-    assert eigs == [0.0, 0.0, 0.0]
+    assert pl.spectra(0, 2.0, 2.0) == [0.0, 0.0, 0.0]
     assert len(pl.profile.durations_all) == 1
     assert len(pl.profile.durations_L) == 1
     assert len(pl.profile.durations_eigs) == 1
-
     filename = tmp_path / "vertex_only_profile.csv"
     pl.time_to_csv(str(filename))
-    assert filename.exists()
+    with filename.open() as stream:
+        (row,) = csv.DictReader(stream)
+    assert int(row["betti"]) == int(row["L_rows"]) == 3
+    assert float(row["lambda"]) == 0

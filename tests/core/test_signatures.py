@@ -48,12 +48,23 @@ def test_surface_has_correct_persistence_and_exports(tmp_path, device, mode):
     assert sig.participation[4][1]["total_participation"] == pytest.approx(1)
     assert sig.participation[5][1]["filtration_b"] == 0.4
     assert sig.diagnostics[5][1]["reused_from"] == 4
-    assert sig.to_torch(device)["betti"].device.type == device
+    tensors = sig.to_torch(device)
+    assert all(t.device.type == device for t in tensors.values())
+    torch.testing.assert_close(
+        tensors["positive_eigenvalues"].cpu(),
+        torch.from_numpy(sig.positive_eigenvalues),
+        equal_nan=True,
+    )
     assert sig.to_numpy()["dimensions"].tolist() == [1, 0]
     sig.to_csv(tmp_path / "table.csv")
     with (tmp_path / "table.csv").open() as fh:
         rows = list(csv.DictReader(fh))
-    assert len(rows) == 20 and float(rows[8]["spectral_gap"]) == pytest.approx(2)
+    assert len(rows) == 20
+    assert float(rows[8]["spectral_gap"]) == pytest.approx(2)
+    assert int(rows[8]["dimension"]) == 1
+    np.testing.assert_allclose(
+        [float(rows[8][f"mode_{i}"]) for i in range(1, 5)], [2, 2, 4, np.nan], atol=1e-8
+    )
 
 
 @pytest.mark.parametrize("pairing", ["ordinary", "successive", "all"])
@@ -72,11 +83,34 @@ def test_homology_only_matches_scalar_queries(monkeypatch, pairing):
     )
 
 
-def test_trajectory_and_missing_features():
-    frames = (np.array(SQUARE) * s for s in (1, 2))
-    result = list(trajectory_signatures(frames, iter([0.3, 0.4]), dimensions=iter([0, 1])))
-    assert [s.betti[0].tolist() for s in result] == [[1, 1], [4, 0]]
-    assert np.isnan(result[1].spectral_gaps).all()
+def test_trajectory_streams_weighted_frames():
+    consumed = []
+
+    def frames():
+        for size in (1, 2, 1):
+            consumed.append(size)
+            yield np.array(SQUARE) * size
+
+    series = trajectory_signatures(
+        frames(),
+        iter([0.1, 0.2]),
+        dimensions=iter([0, 1]),
+        construction_kwargs={"weights": [0.2] * 4},
+    )
+    # At 0.1 the loop only exists when the power weights were forwarded.
+    first = next(series)
+    assert consumed == [1]
+    np.testing.assert_equal(first.betti, [[1, 1], [1, 1]])
+    second = next(series)
+    assert consumed == [1, 2]
+    np.testing.assert_equal(second.betti, [[4, 0], [4, 0]])
+    assert np.isnan(second.spectral_gaps).all()
+    np.testing.assert_equal(next(series).betti, first.betti)
+    with pytest.raises(StopIteration):
+        next(series)
+
+
+def test_missing_features_when_persistent_query_exceeds_budget():
     c = Alpha(points=SQUARE, max_matrix_bytes=1, on_oversize="homology_only")
     sig = c.multiscale_signature(
         [0.3, 0.6], dimensions=[1], pairing="all", include_participation=True
@@ -149,7 +183,12 @@ def test_cache_is_bounded_and_prefixes_reused():
         t.insert([i - 1, i], filtration=i)
     c = Complex(simplex_tree=t)
     b = c.filtered_boundaries[1]
-    assert b.submatrix_at_filtration(20) is b.submatrix_at_filtration(20.25)
+    coo = b.submatrix_at_filtration(20)
+    csr = b.submatrix_at_filtration(20, return_coo=False)
+    assert coo.layout == torch.sparse_coo
+    assert csr.layout == torch.sparse_csr
+    torch.testing.assert_close(coo.to_dense(), csr.to_dense())
+    assert b.submatrix_at_filtration(20.25) is coo
     for i in range(1, 99):
         c.get_L_sparse(0, i)
     assert len(b._submatrix_cache) <= 16

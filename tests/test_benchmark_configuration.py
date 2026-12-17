@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from types import SimpleNamespace
 
@@ -15,7 +16,8 @@ pytestmark = pytest.mark.benchmark
 
 
 @pytest.mark.parametrize("complex_type", ["alpha", "rips"])
-def test_generate_dataset_passes_device_and_dtype(complex_type):
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_generate_dataset_passes_device_and_dtype(complex_type, dtype):
     data = generate_dataset(
         name="sphere",
         n_points=12,
@@ -24,14 +26,17 @@ def test_generate_dataset_passes_device_and_dtype(complex_type):
         num_filtrations=3,
         package="petls-pytorch",
         device="cpu",
-        dtype="float64",
+        dtype=dtype,
         rips_threshold_quantile=0.25 if complex_type == "rips" else None,
     )
 
     assert data["complex"].device == torch.device("cpu")
-    assert data["complex"].dtype == torch.float64
+    assert data["complex"].dtype == getattr(torch, dtype)
+    for boundary in data["complex"].filtered_boundaries:
+        assert boundary.matrix.dtype == getattr(torch, dtype)
+        assert boundary.matrix.device.type == "cpu"
     assert data["metadata"]["device"] == "cpu"
-    assert data["metadata"]["dtype"] == "float64"
+    assert data["metadata"]["dtype"] == dtype
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
@@ -213,10 +218,14 @@ def test_benchmark_summary_excludes_skipped_and_handles_empty_suite():
         filtration_a=0.0,
         filtration_b=1.0,
     )
-    completed = BenchmarkResult(matrix_rows=3, total_time_ms=100.0, **common)
+    completed = BenchmarkResult(
+        matrix_rows=3, total_time_ms=100.0, complex_build_time_ms=200, **common
+    )
+    next_request = replace(completed, request_index=1, filtration_b=2.0)
     skipped = BenchmarkResult(matrix_rows=99, skipped=True, **common)
-    summary = BenchmarkSuiteResult("mixed", [completed, skipped]).summary()
-    assert summary["num_completed"] == 1
+    summary = BenchmarkSuiteResult("mixed", [completed, next_request, skipped]).summary()
+    assert summary["num_completed"] == 2
+    assert summary["complex_build_time_sec"] == pytest.approx(0.2)
     assert summary["num_skipped"] == 1
     assert summary["mean_total_ms"] == 100.0
     assert summary["max_matrix_rows"] == 99
@@ -225,8 +234,6 @@ def test_benchmark_summary_excludes_skipped_and_handles_empty_suite():
 
 
 def test_comparison_checks_all_modes_and_keeps_failed_attempt_time():
-    from dataclasses import replace
-
     from benchmark.compare import validate_results
 
     reference = BenchmarkResult(
@@ -249,6 +256,12 @@ def test_comparison_checks_all_modes_and_keeps_failed_attempt_time():
         positive_modes=[{"value": value, "quality": "certified"} for value in [1, 2, 3]],
     )
     assert validate_results([partial], [reference])["passed"] == 1
+    for mismatch in (
+        replace(partial, filtration_b=2.0),
+        replace(partial, betti=2),
+        replace(partial, spectral_nullity=2),
+    ):
+        assert validate_results([mismatch], [reference])["failed"] == 1, mismatch
     wrong_later_mode = replace(partial, positive_eigenvalues=[1, 2, 4])
     assert validate_results([wrong_later_mode], [reference])["failed"] == 1
     unavailable = replace(
@@ -294,7 +307,7 @@ def test_presets_keep_tetrahedra_for_cavity_queries():
             if config["complex_type"] == "alpha":
                 assert config["max_dim"] > max(config["dims"]) == 2
     ds = generate_dataset("torus", 40, max_dim=3, num_filtrations=1, filtration_mode="final")
-    assert len(ds["filtrations"]) == 1
+    assert ds["filtrations"] == [ds["all_filtrations"][-1]]
     assert ds["complex"].betti_numbers_at(ds["filtrations"][0])[2] == 0
 
 

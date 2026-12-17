@@ -1,4 +1,4 @@
-"""PETLS-independent behavior tests for the Alpha and Rips variants."""
+"""PETLS-independent behavior tests for the Alpha, Rips and directed flag variants."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import torch
 
 from petls_pytorch.variants.alpha import Alpha
 from petls_pytorch.variants.rips import Rips
+from petls_pytorch.variants.dflag import dFlag
 
 pytestmark = pytest.mark.native
 
@@ -71,8 +72,7 @@ def test_alpha_native_validation_and_request_list():
 def test_alpha_native_eigenvectors_satisfy_the_laplacian_equation():
     complex_ = Alpha(points=POINTS_4, max_dim=3)
     values, vectors = complex_.eigenpairs(1, 0.25, 0.5)
-    if not values:
-        pytest.skip("No eigenvalues to verify")
+    assert len(values) == 3
     laplacian = complex_.get_L(1, 0.25, 0.5)
     for index, value in enumerate(values):
         np.testing.assert_allclose(
@@ -123,3 +123,21 @@ def test_rips_native_distance_inputs_agree():
     assert set(points) == set(distances)
     for key in points:
         np.testing.assert_allclose(points[key], distances[key], atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("filename", ["d4-mwe.flag", "cycle_no_bdy.flag"])
+def test_directed_filtration_and_laplacian_terms(filename):
+    graph = dFlag(f"tests/variants/data/flag/{filename}", max_dim=3)
+    scales = sorted({t for values in graph.simplex_filtrations for t in values})
+    assert graph.get_all_filtrations() == pytest.approx(scales)
+    top = graph.top_dim
+    for a, b in [*zip(scales, scales[1:]), (scales[-1], scales[-1])]:
+        for dim in range(top + 1):
+            up = graph.get_up(dim, a, b)
+            torch.testing.assert_close(
+                graph.get_L(dim, a, b), up + graph.get_down(dim, a), atol=1e-4, rtol=1e-3
+            )
+            if dim == top:
+                rows = sum(t <= a for t in graph.simplex_filtrations[top])
+                assert up.shape == (rows, rows)
+                assert torch.count_nonzero(up) == 0

@@ -38,9 +38,8 @@ def test_eigvalsh_on_tridiagonal():
             L[i - 1, i] = -1.0
 
     vals = solve_eigenvalues(L, algorithm="eigvalsh")
-    # First eigenvalue of connected graph Laplacian is 0
-    assert abs(vals[0].item()) < 1e-5
-    assert vals[-1].item() > 3.0
+    expected = 2 - 2 * torch.cos(torch.arange(n) * torch.pi / n)
+    torch.testing.assert_close(vals, expected, atol=1e-6, rtol=1e-6)
 
 
 def test_eigvalsh_on_empty():
@@ -87,6 +86,7 @@ def test_eigenpairs_basic():
     expected = torch.tensor([1.0, 2.0, 3.0])
     assert_tensors_close(vals, expected)
 
+    torch.testing.assert_close(L @ vecs, vecs * vals)
     # Check orthonormality
     identity = vecs.T @ vecs
     assert_tensors_close(identity, torch.eye(3))

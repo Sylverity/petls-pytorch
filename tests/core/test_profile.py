@@ -18,10 +18,11 @@ def test_profile_uses_cpu_timer_by_default():
     assert profile.device == torch.device("cpu")
 
 
-def test_complex_profile_follows_complex_device():
-    complex_ = petls_pytorch.Complex(boundaries=[], filtrations=[[0.0]], device="cpu")
-    assert isinstance(complex_.profile._timer_all, Timer)
-    assert complex_.profile.device == torch.device("cpu")
+def test_complex_profile_follows_complex_device(tensor_device):
+    complex_ = petls_pytorch.Complex(boundaries=[], filtrations=[[0.0]], device=tensor_device)
+    timer = CudaTimer if tensor_device.type == "cuda" else Timer
+    assert isinstance(complex_.profile._timer_all, timer)
+    assert complex_.profile.device == tensor_device
 
 
 def test_profile_selects_cuda_event_timers(monkeypatch):

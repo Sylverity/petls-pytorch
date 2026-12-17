@@ -1,5 +1,7 @@
 """Focused API behavior that complements numerical PETLS parity tests."""
 
+from itertools import combinations_with_replacement
+
 import numpy as np
 import pytest
 import torch
@@ -8,35 +10,40 @@ import petls_pytorch
 
 
 @pytest.fixture
-def small_complex():
-    """Small test complex with known spectra."""
-    d1 = np.array([[-1, 0, -1], [1, -1, 0], [0, 1, 1]], dtype=np.float32)
-    d2 = np.array([[1], [1], [-1]], dtype=np.float32)
-    filtrations = [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [5.0]]
-    return petls_pytorch.Complex([d1, d2], filtrations)
+def small_complex(small_boundaries, small_filtrations):
+    return petls_pytorch.Complex(small_boundaries, small_filtrations)
 
 
-def test_eigenpairs_allpairs_signature(small_complex):
-    """eigenpairs accepts allpairs keyword for API parity."""
-    result = small_complex.eigenpairs(allpairs=True)
-    assert isinstance(result, list)
-    assert len(result) > 0
-    for item in result:
-        assert len(item) == 5
-        dim, a, b, vals, vecs = item
+@pytest.mark.parametrize("method", ["spectra", "eigenpairs"])
+def test_allpairs_covers_every_interval_once(small_complex, method):
+    expected = [
+        (dim, a, b) for a, b in combinations_with_replacement(range(6), 2) for dim in range(3)
+    ]
+    rows = getattr(small_complex, method)(allpairs=True)
+    assert isinstance(rows, list)
+    assert [tuple(row[:3]) for row in rows] == expected
+    for dim, a, b, values, *extra in rows:
         assert isinstance(dim, int)
-        assert isinstance(vals, list)
-        assert isinstance(vecs, torch.Tensor)
+        assert isinstance(values, list)
+        np.testing.assert_allclose(values, small_complex.spectra(dim, a, b), atol=1e-10)
+        if method == "eigenpairs":
+            (vectors,) = extra
+            assert isinstance(vectors, torch.Tensor)
+            assert vectors.shape == (len(values), len(values))
+            matrix = small_complex.get_L(dim, a, b)
+            torch.testing.assert_close(matrix @ vectors, vectors * vectors.new_tensor(values))
+        else:
+            assert not extra
 
 
-def test_print_boundaries_does_not_raise(small_complex, capsys):
+def test_print_boundaries_includes_every_dimension(small_complex, capsys):
     """print_boundaries is exposed and prints boundary information."""
     small_complex.print_boundaries()
     captured = capsys.readouterr()
-    assert "d_0" in captured.out
+    assert all(f"d_{dim}" in captured.out for dim in range(3))
 
 
-def test_profile_wrap_up(small_complex):
+def test_profile_wrap_up():
     """Profile.wrap_up records one computation and computes Betti/λ."""
     profile = petls_pytorch.Profile()
     profile.wrap_up(dim=0, a=3.0, b=4.0, L_rows=3, eigs=[0.0, 1.0, 2.0])

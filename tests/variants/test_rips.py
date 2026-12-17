@@ -100,28 +100,6 @@ def _ref_rips_file(threshold=None):
 
 
 # ---------------------------------------------------------------------------
-# Construction tests
-# ---------------------------------------------------------------------------
-
-
-class TestRipsConstruction:
-    def test_top_dim_matches_reference_points(self):
-        ref = _ref_rips_points()
-        test = _rips_points()
-        assert test.top_dim == ref.pl.top_dim
-
-    def test_top_dim_matches_reference_distances(self):
-        ref = _ref_rips_distances()
-        test = _rips_distances()
-        assert test.top_dim == ref.pl.top_dim
-
-    def test_top_dim_matches_reference_file(self):
-        ref = _ref_rips_file()
-        test = _rips_file()
-        assert test.top_dim == ref.pl.top_dim
-
-
-# ---------------------------------------------------------------------------
 # Spectra parity with reference (no threshold)
 # ---------------------------------------------------------------------------
 
@@ -141,13 +119,6 @@ class TestRipsSpectraNoThreshold:
         ref = _ref_rips_file()
         test = _rips_file()
         _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_all_three_inputs_agree(self):
-        pts = _extract_spectra(_rips_points())
-        dist = _extract_spectra(_rips_distances())
-        fil = _extract_spectra(_rips_file())
-        _compare_spectra(pts, dist)
-        _compare_spectra(pts, fil)
 
 
 # ---------------------------------------------------------------------------
@@ -170,13 +141,6 @@ class TestRipsSpectraThreshold:
         ref = _ref_rips_file(threshold=4.5)
         test = _rips_file(threshold=4.5)
         _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_all_three_inputs_agree(self):
-        pts = _extract_spectra(_rips_points(threshold=4.5))
-        dist = _extract_spectra(_rips_distances(threshold=4.5))
-        fil = _extract_spectra(_rips_file(threshold=4.5))
-        _compare_spectra(pts, dist)
-        _compare_spectra(pts, fil)
 
 
 # ---------------------------------------------------------------------------

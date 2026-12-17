@@ -21,24 +21,6 @@ from tests.conftest import assert_tensors_close
 # ---------------------------------------------------------------------------
 
 
-def test_construction_from_numpy():
-    """Basic construction with numpy dense input."""
-    B = np.array([[1, 0, -1], [0, 1, 1]], dtype=np.float32)
-    domain_f = [0.0, 1.0, 2.0]
-    range_f = [0.0, 1.0]
-
-    fbm = FilteredBoundaryMatrix(
-        matrix=torch.from_numpy(B).to_sparse_coo(),
-        domain_filtrations=torch.tensor(domain_f, dtype=torch.float64),
-        range_filtrations=torch.tensor(range_f, dtype=torch.float64),
-    )
-
-    assert fbm.shape == (2, 3)
-    assert fbm.num_rows == 2
-    assert fbm.num_cols == 3
-    assert fbm.matrix._nnz() == 4  # four nonzeros
-
-
 @pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta state")
 @pytest.mark.filterwarnings("ignore:Sparse invariant checks are implicitly disabled")
 def test_construction_accepts_csr_input():
@@ -57,7 +39,8 @@ def test_construction_accepts_csr_input():
     assert complex_.filtered_boundaries[1].shape == (2, 2)
 
 
-def test_filtration_sorting_enforced():
+@pytest.mark.parametrize("domain, range_", [([2, 1], [0, 1]), ([0, 1], [2, 1])])
+def test_filtration_sorting_enforced(domain, range_):
     """Unsorted filtrations should raise ValueError."""
     B = torch.sparse_coo_tensor(
         indices=torch.tensor([[0, 1], [0, 1]]),
@@ -67,8 +50,8 @@ def test_filtration_sorting_enforced():
     with pytest.raises(ValueError, match="non-decreasing"):
         FilteredBoundaryMatrix(
             matrix=B,
-            domain_filtrations=torch.tensor([2.0, 1.0], dtype=torch.float64),
-            range_filtrations=torch.tensor([0.0, 1.0], dtype=torch.float64),
+            domain_filtrations=torch.tensor(domain, dtype=torch.float64),
+            range_filtrations=torch.tensor(range_, dtype=torch.float64),
         )
 
 
@@ -118,16 +101,17 @@ def test_submatrix_at_filtration_exact():
     We construct a boundary matrix where the top-left block at filtration=1.0
     is easy to predict.
     """
-    # 4x3 matrix, domain filts [0,1,2], range filts [0,1,2,3]
-    indices = torch.tensor([[0, 1, 2, 3], [0, 0, 1, 2]])  # row, col
-    values = torch.tensor([1.0, 2.0, 3.0, 4.0])
-    B = torch.sparse_coo_tensor(indices=indices, values=values, size=(4, 3))
+    data = np.array([[1, 0, 0], [2, 0, 0], [0, 3, 0], [0, 0, 4]], dtype=np.float32)
+    B = torch.from_numpy(data).to_sparse_coo()
 
     fbm = FilteredBoundaryMatrix(
         matrix=B,
         domain_filtrations=torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64),
         range_filtrations=torch.tensor([0.0, 1.0, 2.0, 3.0], dtype=torch.float64),
     )
+
+    assert fbm.shape == (fbm.num_rows, fbm.num_cols) == (4, 3)
+    assert fbm.matrix._nnz() == 4
 
     # At a=1.0: cols 0..1, rows 0..1 -> submatrix is 2x2
     sub = fbm.submatrix_at_filtration(1.0)
@@ -175,42 +159,17 @@ def test_submatrix_at_filtration_empty():
 # ---------------------------------------------------------------------------
 
 
-def test_transpose():
-    """Transpose swaps domain/range and filtrations."""
-    B = torch.sparse_coo_tensor(
-        indices=torch.tensor([[0, 1], [0, 1]]),
-        values=torch.tensor([1.0, 2.0]),
-        size=(2, 3),
+def test_transpose_preserves_values_and_device(tensor_device):
+    data = torch.tensor([[1.0, -2.0, 0.0], [0.0, 0.0, 3.0]])
+    boundary = FilteredBoundaryMatrix(
+        matrix=data.to_sparse_coo(),
+        domain_filtrations=torch.tensor([1.0, 2.0, 3.0]),
+        range_filtrations=torch.tensor([0.0, 1.0]),
+        device=tensor_device,
     )
-    fbm = FilteredBoundaryMatrix(
-        matrix=B,
-        domain_filtrations=torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64),
-        range_filtrations=torch.tensor([0.0, 1.0], dtype=torch.float64),
-    )
-
-    fbm_t = fbm.transpose()
-    assert fbm_t.shape == (3, 2)
-    assert torch.allclose(fbm_t.domain_filtrations, fbm.range_filtrations)
-    assert torch.allclose(fbm_t.range_filtrations, fbm.domain_filtrations)
-
-
-# ---------------------------------------------------------------------------
-# Device tests
-# ---------------------------------------------------------------------------
-
-
-def test_device_placement():
-    """All tensors should reside on the configured device."""
-    B = torch.sparse_coo_tensor(
-        indices=torch.tensor([[0], [0]]),
-        values=torch.tensor([1.0]),
-        size=(2, 2),
-    )
-    fbm = FilteredBoundaryMatrix(
-        matrix=B,
-        domain_filtrations=torch.tensor([0.0, 1.0], dtype=torch.float64),
-        range_filtrations=torch.tensor([0.0, 1.0], dtype=torch.float64),
-    )
-    assert fbm.matrix.device == fbm.device
-    assert fbm.domain_filtrations.device == fbm.device
-    assert fbm.range_filtrations.device == fbm.device
+    transposed = boundary.transpose()
+    assert transposed.shape == (3, 2)
+    assert transposed.device == tensor_device
+    torch.testing.assert_close(transposed.matrix.to_dense(), data.T.to(tensor_device))
+    torch.testing.assert_close(transposed.domain_filtrations, boundary.range_filtrations)
+    torch.testing.assert_close(transposed.range_filtrations, boundary.domain_filtrations)

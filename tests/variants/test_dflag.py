@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
 
 pytestmark = pytest.mark.parity
 
@@ -34,16 +33,6 @@ class TestdFlagConstruction:
         ref = petls.dFlag(CYCLE_PATH, 3)
         test = dFlag(CYCLE_PATH, 3)
         assert test.top_dim == ref.pl.top_dim
-
-    def test_filtration_count_matches_mwe(self):
-        test = dFlag(MWE_PATH, 3)
-        expected = sorted({value for values in test.simplex_filtrations for value in values})
-        assert test.get_all_filtrations() == pytest.approx(expected, abs=ATOL)
-
-    def test_filtration_count_matches_cycle(self):
-        test = dFlag(CYCLE_PATH, 3)
-        expected = sorted({value for values in test.simplex_filtrations for value in values})
-        assert test.get_all_filtrations() == pytest.approx(expected, abs=ATOL)
 
 
 class TestdFlagLaplacian:
@@ -102,30 +91,6 @@ class TestdFlagLaplacian:
                 ref_eigs = np.linalg.eigvalsh(ref_down)
                 test_eigs = np.linalg.eigvalsh(test_down.cpu().numpy())
                 np.testing.assert_allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL)
-
-    def test_L_equals_up_plus_down_mwe(self):
-        test = dFlag(MWE_PATH, 3)
-        filts = test.get_all_filtrations()
-        for dim in range(test.top_dim + 1):
-            for i in range(len(filts) - 1):
-                a, b = filts[i], filts[i + 1]
-                L = test.get_L(dim, a, b)
-                up = test.get_up(dim, a, b)
-                down = test.get_down(dim, a)
-                np.testing.assert_allclose(
-                    L.cpu().numpy(),
-                    (up + down).cpu().numpy(),
-                    atol=ATOL,
-                    rtol=RTOL,
-                )
-
-    def test_get_up_top_dim_is_zero(self):
-        test = dFlag(MWE_PATH, 3)
-        filts = test.get_all_filtrations()
-        for a, b in [(filts[0], filts[1]), (filts[-2], filts[-1])]:
-            up = test.get_up(test.top_dim, a, b)
-            assert up.shape[0] == up.shape[1]
-            assert torch.allclose(up, torch.zeros_like(up))
 
 
 class TestdFlagSpectra:

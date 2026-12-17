@@ -93,28 +93,14 @@ def test_weighted_ring_has_one_tunnel_and_negative_vertex_births(monkeypatch):
     assert all(filtration <= 0.0 for values in cutoff.simplex_filtrations for filtration in values)
 
 
-def test_filled_tetrahedron_has_no_tunnel():
-    points = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ]
+def test_weighted_tetrahedron_fills_cavity():
+    # The last face of this regular tetrahedron enters near 0.819,
+    # before the volume at 0.920375. Both sublevels have zero tunnels.
+    points = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)
     alpha = Alpha(points=points, weights=[0.05, 0.07, 0.09, 0.11], max_dim=3)
-    assert alpha.betti_numbers_at(1.0)[1] == 0
-
-
-def test_weighted_octahedral_shell_has_one_cavity():
-    points = [
-        [1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [0.0, 0.0, -1.0],
-    ]
-    alpha = Alpha(points=points, weights=[0.8] * len(points), max_dim=3)
-    assert alpha.betti_numbers_at(0.0)[2] == 1
+    assert len(alpha.simplices_by_dimension[3]) == 1
+    assert alpha.betti_numbers_at(0.86) == {0: 1, 1: 0, 2: 1, 3: 0}
+    assert alpha.betti_numbers_at(1.0) == {0: 1, 1: 0, 2: 0, 3: 0}
 
 
 def test_unweighted_and_zero_weight_alpha_have_parity():

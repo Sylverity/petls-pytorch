@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 import torch
 from scipy import sparse
+
+from petls_pytorch.core import low_modes
 from petls_pytorch import Complex, Rips, dFlag, PersistentSheafLaplacian
 
 
@@ -132,3 +134,28 @@ def test_empty_signature():
     sig = Complex().multiscale_signature([0, 1])
     np.testing.assert_equal(sig.betti, [[0], [0]])
     assert np.isnan(sig.spectral_gaps).all()
+
+
+def test_repeated_exact_vector_cannot_certify_two_modes(monkeypatch):
+    c = Rips(points=[[0], [1], [2]], max_dim=0, threshold=2, max_matrix_rows=2)
+    vector = torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64) / np.sqrt(2)
+
+    def duplicate(*args):
+        return (
+            torch.tensor([3.0, 3.0], dtype=torch.float64),
+            torch.stack([vector, vector], 1),
+            1,
+            0.0,
+        )
+
+    monkeypatch.setattr(low_modes, "block_lowest", duplicate)
+    result = c.positive_spectrum(0, 2, positive_modes=2)
+    assert result["least_nonzero_eigenvalue"] is None
+    assert [m["quality"] for m in result["positive_modes"]] == ["unavailable"] * 2
+
+
+def test_resolve_small_physical_mode_in_float64():
+    c = Complex(
+        boundaries=[np.diag(np.sqrt([5e-7, 1]))], filtrations=[[0, 0]] * 2, dtype=torch.float64
+    )
+    assert c.nonzero_spectra(0, 0, 0) == pytest.approx([5e-7, 1], abs=1e-12)

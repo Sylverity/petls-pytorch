@@ -1,67 +1,27 @@
-"""Tests for explicit device placement."""
-
-from __future__ import annotations
+"""Storage and profiling on explicitly requested devices."""
 
 import numpy as np
-import torch
+import pytest
 
-from petls_pytorch.core.complex import Complex
-from petls_pytorch.core.filtered_boundary import FilteredBoundaryMatrix
-from petls_pytorch.variants.alpha import Alpha
-from petls_pytorch.variants.rips import Rips
+from petls_pytorch import Alpha, Complex, Rips
 
 
-def _assert_complex_on_device(pl, device: str) -> None:
-    expected = torch.device(device)
-    assert pl.device == expected
-    for fbm in pl.filtered_boundaries:
-        assert fbm.matrix.device == expected
-        assert fbm.domain_filtrations.device == expected
-        assert fbm.range_filtrations.device == expected
-
-
-def test_complex_uses_explicit_device():
-    d1 = np.array([[-1]], dtype=np.float64)
-    pl = Complex(boundaries=[d1], filtrations=[[0.0], [1.0]], device=torch.device("cpu"))
-
-    _assert_complex_on_device(pl, "cpu")
-
-
-def test_alpha_uses_explicit_device():
-    pl = Alpha(
-        points=[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
-        max_dim=1,
-        device=torch.device("cpu"),
-    )
-
-    _assert_complex_on_device(pl, "cpu")
-
-
-def test_rips_uses_explicit_device():
-    pl = Rips(
-        distances=[[0.0, 1.0], [1.0, 0.0]],
-        max_dim=1,
-        threshold=2.0,
-        device=torch.device("cpu"),
-    )
-
-    _assert_complex_on_device(pl, "cpu")
-
-
-def test_filtered_boundary_transpose_preserves_device():
-    fbm = FilteredBoundaryMatrix(
-        matrix=torch.sparse_coo_tensor(
-            indices=torch.tensor([[0], [0]]),
-            values=torch.tensor([1.0]),
-            size=(1, 1),
-        ),
-        domain_filtrations=torch.tensor([0.0]),
-        range_filtrations=torch.tensor([0.0]),
-        device=torch.device("cpu"),
-    )
-
-    fbm_t = fbm.transpose()
-
-    assert fbm_t.device == torch.device("cpu")
-    assert fbm_t.domain_filtrations.device == torch.device("cpu")
-    assert fbm_t.range_filtrations.device == torch.device("cpu")
+@pytest.mark.parametrize(
+    "constructor, kwargs",
+    [
+        (Complex, dict(boundaries=[np.array([[-1.0], [1.0]])], filtrations=[[0, 0], [1]])),
+        (Alpha, dict(points=[[0, 0], [1, 0], [0.5, 1]], max_dim=1)),
+        (Rips, dict(distances=[[0, 1], [1, 0]], max_dim=1, threshold=2)),
+    ],
+    ids=["complex", "alpha", "rips"],
+)
+def test_explicit_device(constructor, kwargs, tensor_device):
+    complex_ = constructor(device=tensor_device, **kwargs)
+    assert complex_.device == tensor_device
+    assert complex_.profile.device == tensor_device
+    assert len(complex_.filtered_boundaries) >= 2
+    for boundary in complex_.filtered_boundaries:
+        assert boundary.device == tensor_device
+        assert boundary.matrix.device == tensor_device
+        assert boundary.domain_filtrations.device == tensor_device
+        assert boundary.range_filtrations.device == tensor_device

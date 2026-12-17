@@ -84,30 +84,15 @@ def _compare_spectra(ref_dict, test_dict):
 
 
 # ---------------------------------------------------------------------------
-# Construction tests
-# ---------------------------------------------------------------------------
-
-
-class TestAlphaConstruction:
-    def test_top_dim_matches_reference_points(self, ref_alpha_points, torch_alpha_points):
-        assert torch_alpha_points.top_dim == ref_alpha_points.pl.top_dim
-
-    def test_top_dim_matches_reference_off(self, ref_alpha_off, torch_alpha_off):
-        assert torch_alpha_off.top_dim == ref_alpha_off.pl.top_dim
-
-    def test_filtration_count_matches(self, ref_alpha_points, torch_alpha_points):
-        ref_filts = ref_alpha_points.pl.get_all_filtrations()
-        torch_filts = torch_alpha_points.get_all_filtrations()
-        assert torch_filts == pytest.approx(ref_filts, abs=ATOL)
-
-
-# ---------------------------------------------------------------------------
 # Spectra parity with reference
 # ---------------------------------------------------------------------------
 
 
 class TestAlphaSpectra:
     def test_spectra_points_vs_reference(self, ref_alpha_points, torch_alpha_points):
+        assert torch_alpha_points.get_all_filtrations() == pytest.approx(
+            ref_alpha_points.pl.get_all_filtrations(), abs=ATOL
+        )
         ref = _extract_spectra(ref_alpha_points)
         test = _extract_spectra(torch_alpha_points)
         _compare_spectra(ref, test)
@@ -118,20 +103,13 @@ class TestAlphaSpectra:
         _compare_spectra(ref, test)
 
     def test_spectra_allpairs_vs_reference(self, ref_alpha_points, torch_alpha_points):
-        # allpairs=True for reference doesn't work the same way (C++ method),
-        # so we just verify our allpairs produces a superset.
-        test_all = torch_alpha_points.spectra(allpairs=True)
-        ref_dict = _extract_spectra(ref_alpha_points)
-        for item in test_all:
-            dim, a, b, eigs = item
-            key = (dim, a, b)
-            if key in ref_dict:
-                np.testing.assert_allclose(
-                    np.asarray(eigs, dtype=np.float64),
-                    ref_dict[key],
-                    atol=ATOL,
-                    rtol=RTOL,
-                )
+        reference = ref_alpha_points.pl.spectra_allpairs()
+        actual = torch_alpha_points.spectra(allpairs=True)
+        assert len(actual) == len(reference) == 40
+        _compare_spectra(
+            {(d, a, b): np.asarray(vals) for d, a, b, vals in reference},
+            {(d, a, b): np.asarray(vals) for d, a, b, vals in actual},
+        )
 
 
 # ---------------------------------------------------------------------------

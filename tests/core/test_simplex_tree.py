@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gudhi
+import numpy as np
 
 from petls_pytorch.core.complex import Complex
 
@@ -17,11 +18,18 @@ def test_simplex_tree_constructor():
 
     spectra = pl.spectra()
     assert isinstance(spectra, list)
-    # Should have entries for dims 0, 1, 2
-    dims = [s[0] for s in spectra]
-    assert 0 in dims
-    assert 1 in dims
-    assert 2 in dims
+    # The initial edge persists into the filled triangle.
+    expected = [
+        (0, 0, 4, [0, 3]),
+        (1, 0, 4, [2]),
+        (2, 0, 4, []),
+        (0, 4, 4, [0, 3, 3]),
+        (1, 4, 4, [3, 3, 3]),
+        (2, 4, 4, [3]),
+    ]
+    for row, target in zip(spectra, expected, strict=True):
+        assert row[:3] == target[:3]
+        np.testing.assert_allclose(row[3], target[3], atol=1e-12)
 
 
 def test_simplex_tree_filtrations():

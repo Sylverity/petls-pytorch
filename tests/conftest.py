@@ -3,7 +3,7 @@ pytest configuration and shared fixtures.
 
 Provides:
   - reference_petls: imported original PETLS package for ground-truth tests.
-  - small_complex_fixtures: exact boundary matrices from PETLS tests/core/test_base.py
+  - small_complex32: exact boundary matrices from PETLS tests/core/test_base.py
   - comparison helpers: assert_tensors_close against reference outputs.
 """
 
@@ -60,6 +60,14 @@ def small_filtrations():
 
 
 @pytest.fixture
+def small_complex32(small_boundaries, small_filtrations):
+    """The canonical triangle in the reference implementation's precision."""
+    from petls_pytorch import Complex
+
+    return Complex(boundaries=small_boundaries, filtrations=small_filtrations, dtype=torch.float32)
+
+
+@pytest.fixture
 def ref_small_complex(reference_petls, small_boundaries, small_filtrations):
     """Original PETLS Complex on the small test fixture."""
     return reference_petls.Complex(small_boundaries, small_filtrations)
@@ -94,3 +102,15 @@ def assert_spectra_close(
     assert len(actual) == len(expected), f"Length mismatch: {len(actual)} vs {len(expected)}"
     for i, (a, e) in enumerate(zip(actual, expected)):
         assert abs(a - e) < atol, f"Eigenvalue {i} differs: {a} vs {e} (atol={atol})"
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA")
+        ),
+    ]
+)
+def tensor_device(request):
+    return torch.device(request.param)

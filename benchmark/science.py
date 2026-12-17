@@ -60,6 +60,7 @@ def analytic(device):
             )
     # A weighted octahedral shell fills between scales 0 and 0.25.
     a = Alpha(points=np.vstack((np.eye(3), -np.eye(3))), weights=[0.8] * 6, device=device)
+    np.testing.assert_equal(a.betti_numbers_at(0.0)[2], 1)
     shell = a.multiscale_signature([0, 0.25], [2], pairing="all", include_participation=True)
     np.testing.assert_equal(shell.betti[:, 0], [1, 0, 0])
     np.testing.assert_allclose(
