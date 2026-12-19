@@ -355,6 +355,7 @@ def render_molecular_frames(
     frames_path = workspace / "renderer-frames"
     job_path = workspace / "renderer-job.json"
     write_renderer_trajectory(trajectory_path, molecules, points, alpha, scales, harmonic_triangles)
+    source_hash = hashlib.sha256(trajectory_path.read_bytes()).hexdigest()
     job = {
         "version": 1,
         "topology": {"path": trajectory_path.name, "bond_perception_tolerance": 1.3},
@@ -372,7 +373,7 @@ def render_molecular_frames(
                 "selection": "not element He and not element Ne",
                 "color": None,
                 "opacity": 0.92,
-                "render_profile": "cylview",
+                "render_profile": "cylindrical",
                 "hydrogen_visibility": "hidden",
             },
             {
@@ -432,9 +433,7 @@ def render_molecular_frames(
         "reproducibility": {
             "created_at": "2026-09-02T00:00:00Z",
             "created_by": "PETLS-PyTorch README demo",
-            "source_sha256": {
-                trajectory_path.name: hashlib.sha256(trajectory_path.read_bytes()).hexdigest()
-            },
+            "source_sha256": {"topology": source_hash, "coordinates": source_hash},
         },
     }
     job_path.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
