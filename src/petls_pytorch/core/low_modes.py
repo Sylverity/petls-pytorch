@@ -15,7 +15,7 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
-from petls_pytorch.core.laplacian import _schur_cholesky
+from petls_pytorch.core.laplacian import _free_columns, _schur_cholesky
 
 
 # Device iterations have substantial launch/synchronization overhead on small
@@ -69,6 +69,11 @@ def build_operator(complex_, dim, a, b):
     schur_rows = 0
     if rows and dim + 1 < len(complex_.filtered_boundaries):
         boundary = complex_._scipy_boundary(dim + 1, b)
+        if boundary.shape[0] > rows:
+            future = boundary[rows:].tocoo()
+            free = _free_columns(future.row, future.col, future.data, boundary.shape[1])
+            if free is not None:
+                boundary = boundary[:, free]
         gram = (boundary @ boundary.T).tocsr()
         base = base + gram[:rows, :rows]
         if gram.shape[0] > rows:

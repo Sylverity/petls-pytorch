@@ -8,21 +8,27 @@ get_L, get_up, get_down, spectra, and eigenpairs.
 
 from __future__ import annotations
 
-from itertools import combinations_with_replacement, pairwise
 import logging
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import combinations_with_replacement, pairwise
+from time import perf_counter
 from typing import Any, Callable, Hashable, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
 
 from petls_pytorch._config import resolve_device, resolve_dtype
-from petls_pytorch.core.eigenvalues import EIGENVALUE_ORDERS, summarize_eigenvalues
+from petls_pytorch.core.eigenvalues import (
+    _CUDA_CPU_FALLBACK_ROWS,
+    EIGENVALUE_ORDERS,
+    summarize_eigenvalues,
+)
 from petls_pytorch.core.filtered_boundary import FilteredBoundaryMatrix
 from petls_pytorch.core.laplacian import _laplacian_rows
 from petls_pytorch.core.profile import Profile
-
 
 _SPARSE_BLOCK_MAX_EIGENVALUES = 256
 _SPARSE_LU_MAX_ROWS = 6_000
@@ -623,12 +629,12 @@ class Complex:
         eigenvalue_order: str | None = None,
         recover_kernel: bool = False,
     ) -> _SparseEigenpairsResult:
+        import scipy.sparse.linalg
+
         from petls_pytorch.core.eigenvalues import (
             eigenvalue_indices,
             select_eigenpairs,
         )
-
-        import scipy.sparse.linalg
 
         laplacian = self.get_L_sparse(dim, scale)
         rows = laplacian.shape[0]
@@ -796,6 +802,17 @@ class Complex:
             auto_device=self._auto_device,
         )
 
+    def _full_solve_matrix(self, dim: int, a: float, b: float) -> torch.Tensor:
+        """Keep small automatic solves on the host until the caller needs a tensor."""
+        from petls_pytorch.core.laplacian import get_L
+
+        if self._auto_device and self.device.type == "cuda":
+            if self._laplacian_rows(dim, a) <= _CUDA_CPU_FALLBACK_ROWS:
+                self._guard_dense_laplacian(dim, a, b)
+                mirrors = [fbm.cpu_mirror or fbm for fbm in self.filtered_boundaries]
+                return get_L(dim, a, b, mirrors, self.top_dim, torch.device("cpu"), self.dtype)
+        return self.get_L(dim, a, b)
+
     def get_L_top_dim_flipped(self, a: float) -> torch.Tensor:
         """Get the flipped top-dimension Laplacian B @ B^T.
 
@@ -895,6 +912,66 @@ class Complex:
             return self.filtration_list_to_spectra_request_allpairs(filtrations, dims)
         return self.filtration_list_to_spectra_request(filtrations, dims)
 
+    def _small_spectra(self, requests: list[tuple[int, float, float]]):
+        """Solve one bounded window, keeping profile records in request order."""
+        builds = []
+        solutions = {}
+        on_gpu = self.device.type == "cuda" and not self._auto_device
+        if on_gpu:
+            groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
+            for i, request in enumerate(requests):
+                self.profile.start_L()
+                matrix = self.get_L(*request)
+                builds.append(self.profile._timer_L.stop())
+                groups.setdefault(len(matrix), []).append((i, matrix))
+
+            for group in groups.values():
+                self.profile.start_eigs()
+                matrices = (
+                    torch.stack([m for _, m in group]) if len(group) > 1 else group[0][1][None]
+                )
+                values = torch.linalg.eigvalsh(matrices)
+                elapsed = self.profile._timer_eigs.stop() / len(group)
+                for (i, _), row in zip(group, values.cpu().tolist(), strict=True):
+                    solutions[i] = (row, elapsed)
+        else:
+            # Only the caller mutates the filtration caches. Independent solves
+            # can overlap each other and the assembly of the next matrix.
+            available = (
+                len(os.sched_getaffinity(0))
+                if hasattr(os, "sched_getaffinity")
+                else (os.cpu_count() or 1)
+            )
+            threads = torch.get_num_threads()
+            workers = min(4, len(requests), available // threads - 1)
+            if threads == 1 or workers < 1:
+                return self._sequential_spectra(requests)
+
+            @torch.no_grad()
+            def solve(matrix: torch.Tensor) -> tuple[list[float], float]:
+                start = perf_counter()
+                values = torch.linalg.eigvalsh(matrix)
+                return values.tolist(), perf_counter() - start
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = []
+                for request in requests:
+                    start = perf_counter()
+                    matrix = self._full_solve_matrix(*request)
+                    builds.append(perf_counter() - start)
+                    pending.append(pool.submit(solve, matrix))
+                solutions = {i: f.result() for i, f in enumerate(pending)}
+
+        responses = []
+        for i, (d, a, b) in enumerate(requests):
+            values, duration = solutions[i]
+            self.profile.durations_L.append(builds[i])
+            self.profile.durations_eigs.append(duration)
+            self.profile.durations_all.append(builds[i] + duration)
+            self.profile.wrap_up(d, a, b, len(values), values)
+            responses.append((d, a, b, values))
+        return responses
+
     def spectra(
         self,
         dim: Optional[int] = None,
@@ -925,6 +1002,35 @@ class Complex:
         """
         # Scalar and batch calls have distinct, stable return types.
         requests = self._spectral_requests(dim, a, b, request_list, allpairs)
+        if (
+            len(requests) >= 3
+            and self._eigs_algorithm == "eigvalsh"
+            and not self.flipped
+            and not self.verbose
+            and len(self.filtered_boundaries) > 1
+        ):
+            responses = []
+            for start in range(0, len(requests), 16):
+                window = requests[start : start + 16]
+                sizes = [self._laplacian_rows(d, a) for d, a, _ in window]
+                # Keep the batch allocation under the object's dense tensor limit.
+                batch_bytes = sum(n * n for n in sizes) * (8 if self.dtype == torch.float64 else 4)
+                gpu_batch = self.device.type == "cuda" and not self._auto_device
+                if (
+                    len(window) >= 3
+                    and min(sizes) >= 2
+                    and max(sizes) <= _CUDA_CPU_FALLBACK_ROWS
+                    and (gpu_batch or max(sizes) >= 64)
+                    and (self.max_matrix_bytes is None or batch_bytes <= self.max_matrix_bytes)
+                ):
+                    responses.extend(self._small_spectra(window))
+                else:
+                    responses.extend(self._sequential_spectra(window))
+            return responses
+        responses = self._sequential_spectra(requests)
+        return responses[0][3] if dim is not None else responses
+
+    def _sequential_spectra(self, requests):
         responses = []
         for d, fa, fb in requests:
             if fb < fa:
@@ -963,7 +1069,12 @@ class Complex:
                 ):
                     rows = self.filtered_boundaries[d].index_of_filtration(False, fa) + 1
                     structural_zeros = max(0, l_rows - rows)
-                L = self.get_L_top_dim_flipped(fa) if structural_zeros else self.get_L(d, fa, fb)
+                if structural_zeros:
+                    L = self.get_L_top_dim_flipped(fa)
+                elif self._eigs_algorithm == "eigvalsh":
+                    L = self._full_solve_matrix(d, fa, fb)
+                else:
+                    L = self.get_L(d, fa, fb)
                 self.profile.stop_L()
 
                 if L.numel() == 0:
@@ -995,8 +1106,6 @@ class Complex:
 
             responses.append((d, fa, fb, eigs_list))
 
-        if dim is not None:
-            return responses[0][3]
         return responses
 
     def eigenpairs(
@@ -1030,10 +1139,10 @@ class Complex:
         requests = self._spectral_requests(dim, a, b, request_list, allpairs)
         responses = []
         for d, fa, fb in requests:
-            L = self.get_L(d, fa, fb)
+            L = self._full_solve_matrix(d, fa, fb)
             vals, vecs = self._solve_eigenpairs(L)
             vals_list = vals.cpu().tolist()
-            responses.append((d, fa, fb, vals_list, vecs))
+            responses.append((d, fa, fb, vals_list, vecs.to(self.device)))
 
         if dim is not None:
             return responses[0][3], responses[0][4]
@@ -1341,7 +1450,7 @@ class Complex:
                         # when ordinary queries are configured for sparse output.
                         # Audit the transition out of the kernel on the actual
                         # matrix. A modular count alone cannot certify a real gap.
-                        matrix = self.get_L(dim, a, b)
+                        matrix = self._full_solve_matrix(dim, a, b)
                         ev, basis = self._solve_eigenpairs(matrix)
                         eigenvalues = ev.detach().cpu().numpy()
                         tol = self._zero_tolerance(eigenvalues)
@@ -1748,7 +1857,7 @@ class Complex:
         """
         from petls_pytorch.core.eigenvalues import solve_eigenvalues
 
-        L = self.get_L(dim, a, b)
+        L = self._full_solve_matrix(dim, a, b)
         values = solve_eigenvalues(L, auto_device=self._auto_device)
         values_np = values.detach().cpu().numpy()
         tolerance = self._zero_tolerance(values_np)
@@ -1756,7 +1865,7 @@ class Complex:
         if PH_basis is not None:
             raw_basis = torch.as_tensor(
                 PH_basis if isinstance(PH_basis, torch.Tensor) else np.asarray(PH_basis),
-                device=self.device,
+                device=L.device,
             )
             if raw_basis.is_complex():
                 raise ValueError("PH_basis must contain real harmonic vectors")

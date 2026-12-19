@@ -14,22 +14,22 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 import torch
 
 from petls_pytorch._config import DEFAULT_DTYPE, resolve_device
+from petls_pytorch.core.eigenvalues import _CUDA_CPU_FALLBACK_ROWS
 
 if TYPE_CHECKING:
     from petls_pytorch.core.filtered_boundary import FilteredBoundaryMatrix
-
-_CUDA_CPU_BUILD_FALLBACK_ROWS = 256
 
 
 def _symmetrize_lower(L: torch.Tensor) -> torch.Tensor:
     """
     Copy lower triangle to upper triangle, matching Eigen::selfadjointView<Lower>.
     """
-    L_tril = torch.tril(L)
-    return L_tril + L_tril.T - torch.diag(L_tril.diagonal())
+    lower = torch.tril(L)
+    return lower.add_(torch.tril(lower, diagonal=-1).T)
 
 
 def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> torch.Tensor:
@@ -37,7 +37,9 @@ def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> t
     B = B.to(dtype=dtype)
     # Large incidence matrices have only a handful of entries per column.
     # Keep the product sparse on CUDA as well as CPU until the final Gram.
-    if B.numel() > 150_000 and B._nnz() <= B.numel() // 8:
+    # Dense GEMM amortizes a larger boundary on CUDA than on CPU.
+    dense_limit = 524_288 if B.is_cuda else 32_768
+    if B.numel() > dense_limit and B._nnz() <= B.numel() // 8:
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(
@@ -54,6 +56,60 @@ def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> t
             pass
     dense = B.to_dense()
     return dense.T @ dense if transpose_left else dense @ dense.T
+
+
+def _free_columns(rows, cols, values, ncols):
+    """Drop coordinates forced to zero by singleton rows in the future boundary.
+
+    A persistent chain x must satisfy B_future x = 0. A row with just one
+    entry forces the corresponding coefficient to zero. Removing that column
+    can expose more singletons. Stop early on long chains of eliminations,
+    leaving any remaining constraints for the usual Schur solve.
+    """
+    if not len(rows) or not np.all(np.abs(values) == 1):
+        return None
+    free = np.ones(ncols, dtype=bool)
+    for _ in range(16):
+        forced = cols[np.bincount(rows)[rows] == 1]
+        if not forced.size:
+            break
+        free[forced] = False
+        keep = free[cols]
+        rows, cols = rows[keep], cols[keep]
+    return None if free.all() else free
+
+
+def _persistent_boundary(fbm: FilteredBoundaryMatrix, b: float, retained: int) -> torch.Tensor:
+    # Use the same structural indices for CPU and GPU. Keep weighted and
+    # differentiable boundaries on the original numerical path.
+    if fbm.matrix.requires_grad:
+        return fbm.submatrix_at_filtration(b)
+    boundary = (fbm.cpu_mirror or fbm).submatrix_at_filtration(b)
+    row, col = boundary.indices().numpy()
+    start = row.searchsorted(retained)
+    if start < len(row):
+        free = _free_columns(
+            row[start:] - retained,
+            col[start:],
+            boundary.values()[start:].numpy(),
+            boundary.shape[1],
+        )
+        if free is not None:
+            keep = free[col]
+            # Compact the future rows too, leaving the retained coordinates intact.
+            r, c = row[keep], col[keep]
+            split = r.searchsorted(retained)
+            future, mapped = np.unique(r[split:], return_inverse=True)
+            r[split:] = retained + mapped
+            c = free.cumsum()[c] - 1
+            boundary = torch.sparse_coo_tensor(
+                torch.from_numpy(np.stack((r, c))),
+                boundary.values()[torch.from_numpy(keep)],
+                (retained + len(future), int(free.sum())),
+                device=boundary.device,
+                is_coalesced=True,
+            )
+    return boundary.to(fbm.device)
 
 
 def _schur_cholesky(block: torch.Tensor) -> torch.Tensor | None:
@@ -147,7 +203,7 @@ def get_up(
 
     Algorithm (Memoli-Wan-Wang):
       1. Extract B_pers = submatrix of B_{dim+1} at filtration b.
-      2. Compute L_up^b = B_pers @ B_pers^T.
+      2. Remove forced-zero columns, then compute B_pers @ B_pers^T.
       3. If no new rows between a and b: return L_up^b.
       4. Partition L_up^b into blocks [A B; C D] at row index a.
       5. Solve D X = C via Cholesky, or a pseudoinverse when D is singular.
@@ -195,11 +251,14 @@ def get_up(
         # No (dim+1)-simplices at b → zero matrix sized to dim-simplices at a
         return torch.zeros(a_row + 1, a_row + 1, dtype=dtype, device=target_device)
 
-    B_pers = fbm.submatrix_at_filtration(b)
-    L_up_b = _sparse_gram(B_pers, transpose_left=False, dtype=dtype)
-
     a_rows = a_row + 1
-    b_rows = b_row + 1
+    B_pers = _persistent_boundary(fbm, b, a_rows)
+    b_rows = B_pers.shape[0]
+    if not B_pers.shape[1]:
+        return torch.zeros(a_rows, a_rows, dtype=dtype, device=target_device)
+    L_up_b = _sparse_gram(B_pers, transpose_left=False, dtype=dtype)
+    if a_rows == b_rows:
+        return L_up_b
 
     A = L_up_b[:a_rows, :a_rows]
     C = L_up_b[a_rows:b_rows, :a_rows]
@@ -221,7 +280,7 @@ def get_up(
         if factor is not None
         else torch.linalg.pinv(D, hermitian=True) @ C
     )
-    return _symmetrize_lower(A - C.T @ X)
+    return _symmetrize_lower(torch.addmm(A, C.T, X, alpha=-1))
 
 
 def get_L(
@@ -259,7 +318,7 @@ def get_L(
         return torch.empty(0, 0, dtype=dtype, device=target_device)
 
     if auto_device and target_device.type == "cuda":
-        if 0 <= l_rows <= _CUDA_CPU_BUILD_FALLBACK_ROWS:
+        if 0 <= l_rows <= _CUDA_CPU_FALLBACK_ROWS:
             cpu_boundaries = [fbm.cpu_mirror for fbm in filtered_boundaries]
             if all(fbm is not None for fbm in cpu_boundaries):
                 L_cpu = get_L(
@@ -273,22 +332,14 @@ def get_L(
                 )
                 return L_cpu.to(device=target_device, dtype=dtype)
 
-    if dim == 0 and len(filtered_boundaries) == 1:
-        return torch.zeros(l_rows, l_rows, dtype=dtype, device=target_device)
+    if dim == 0:
+        if len(filtered_boundaries) == 1:
+            return torch.zeros(l_rows, l_rows, dtype=dtype, device=target_device)
+        return get_up(filtered_boundaries[1], a, b, target_device, dtype)
+    if dim + 1 == len(filtered_boundaries):
+        return get_down(filtered_boundaries[dim], a, target_device, dtype)
 
-    L_up = (
-        get_up(filtered_boundaries[dim + 1], a, b, target_device, dtype)
-        if dim + 1 < len(filtered_boundaries)
-        else torch.zeros(l_rows, l_rows, dtype=dtype, device=target_device)
-    )
-    L_down = (
-        get_down(filtered_boundaries[dim], a, target_device, dtype)
-        if dim > 0
-        else torch.zeros(l_rows, l_rows, dtype=dtype, device=target_device)
-    )
-
-    if L_up.numel() == 0:
-        return L_down
-    if L_down.numel() == 0:
-        return L_up
-    return L_up + L_down
+    # Finish the Schur solve before allocating the down term. Both terms
+    # are fresh dense products, so the sum can reuse the up term's storage.
+    up = get_up(filtered_boundaries[dim + 1], a, b, target_device, dtype)
+    return up.add_(get_down(filtered_boundaries[dim], a, target_device, dtype))

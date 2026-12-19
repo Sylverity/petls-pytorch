@@ -13,10 +13,11 @@ Key design decisions:
 
 from __future__ import annotations
 
-import torch
-import numpy as np
 from collections import OrderedDict
 from typing import cast
+
+import numpy as np
+import torch
 
 from petls_pytorch._config import resolve_device
 
@@ -67,6 +68,11 @@ class FilteredBoundaryMatrix:
             self.matrix = self.matrix.to_sparse_coo().coalesce()
         self.domain_filtrations = domain_filtrations.to(device=target_device, dtype=torch.float64)
         self.range_filtrations = range_filtrations.to(device=target_device, dtype=torch.float64)
+
+        if target_device.type == "cpu":
+            # Zero-copy views for scalar binary searches, including CUDA mirrors.
+            self._domain = self.domain_filtrations.detach().numpy()
+            self._range = self.range_filtrations.detach().numpy()
 
         self.num_rows = self.range_filtrations.shape[0]
         self.num_cols = self.domain_filtrations.shape[0]
@@ -119,10 +125,8 @@ class FilteredBoundaryMatrix:
         """
         if self._cpu_mirror is not None:
             return self._cpu_mirror.index_of_filtration(use_domain, a)
-        filts = self.domain_filtrations if use_domain else self.range_filtrations
-        # searchsorted(..., right=True) gives first index where filts[idx] > a
-        idx = torch.searchsorted(filts, a, right=True).item()
-        return int(idx) - 1
+        filts = self._domain if use_domain else self._range
+        return int(filts.searchsorted(a, side="right")) - 1
 
     @staticmethod
     def _storage_bytes(matrix: torch.Tensor) -> int:
@@ -182,9 +186,18 @@ class FilteredBoundaryMatrix:
         indices = coo.indices()  # shape (2, nnz)
         values = coo.values()
 
-        mask = (indices[0] < n_rows) & (indices[1] < n_cols)
-        sub_indices = indices[:, mask]
-        sub_values = values[mask]
+        if self._cpu_mirror is not None and n_cols * n_rows <= 524_288:
+            # CUDA boolean indexing synchronizes to discover each output size.
+            # Both coalesced copies have the same lexicographic coordinate order.
+            row, col = self._cpu_mirror._coalesced_matrix.indices().numpy()
+            positions = np.flatnonzero(col[: row.searchsorted(n_rows)] < n_cols)
+            selected = torch.from_numpy(positions).to(self.device)
+            sub_indices = indices.index_select(1, selected)
+            sub_values = values.index_select(0, selected)
+        else:
+            mask = (indices[0] < n_rows) & (indices[1] < n_cols)
+            sub_indices = indices[:, mask]
+            sub_values = values[mask]
 
         submatrix = torch.sparse_coo_tensor(
             indices=sub_indices,
@@ -209,13 +222,12 @@ class FilteredBoundaryMatrix:
     ) -> torch.Tensor | None:
         """Return ``B @ B.T`` for cached two-entry incidence columns, if applicable."""
         target_device = torch.device(device) if device is not None else self.device
-        if target_device.type != "cpu":
-            return None
-
         if max_col < 0:
             n_rows = max_row + 1
             return torch.zeros(n_rows, n_rows, dtype=dtype, device=target_device)
 
+        if self.matrix.requires_grad:
+            return None
         incidence_data = (self._cpu_mirror or self)._get_incidence_data()
         if incidence_data is None:
             return None
@@ -224,14 +236,32 @@ class FilteredBoundaryMatrix:
         n_rows = max_row + 1
         n_cols = min(max_col + 1, row_pairs.shape[0])
         rows = row_pairs[:n_cols].numpy()
+        if rows.size and rows.max() >= n_rows:
+            # Unusual raw boundaries can have only one endpoint in the slice.
+            return None
+        if target_device.type == "cuda":
+            if not self.matrix.is_cuda:
+                return None
+            # Accumulate the four entries of each column's outer product directly.
+            device_pairs = self._get_incidence_data()
+            if device_pairs is None:
+                return None
+            pairs, coeffs = device_pairs
+            ends = pairs[:n_cols]
+            weights = coeffs[:n_cols].to(dtype=dtype)
+            entries = ends[:, :, None] * n_rows + ends[:, None, :]
+            products = weights[:, :, None] * weights[:, None, :]
+            flat = torch.zeros(n_rows * n_rows, dtype=dtype, device=target_device)
+            flat.index_add_(0, entries.flatten(), products.flatten())
+            return flat.view(n_rows, n_rows)
+
         values = (
             value_pairs[:n_cols]
             .numpy()
             .astype(np.float64 if dtype == torch.float64 else np.float32, copy=False)
         )
-        valid = (rows < n_rows).all(axis=1)
-        r0, r1 = rows[valid].T
-        v0, v1 = values[valid].T
+        r0, r1 = rows.T
+        v0, v1 = values.T
         matrix = np.zeros((n_rows, n_rows), dtype=values.dtype)
         np.add.at(matrix, (r0, r0), v0 * v0)
         np.add.at(matrix, (r1, r1), v1 * v1)
@@ -255,14 +285,18 @@ class FilteredBoundaryMatrix:
         coo = self._coalesced_matrix
         indices = coo.indices()
         cols = indices[1]
-        counts = torch.bincount(cols, minlength=self.num_cols)
-        if not bool(torch.all(counts == 2)):
+        # A CUDA mirror has already checked the same column counts.
+        if self._cpu_mirror is not None:
+            two_entries = self._cpu_mirror._get_incidence_data() is not None
+        else:
+            two_entries = bool(torch.all(torch.bincount(cols, minlength=self.num_cols) == 2))
+        if not two_entries:
             self._incidence_data = False
             return None
 
         order = torch.argsort(cols)
-        row_pairs = indices[0, order].reshape(self.num_cols, 2)
-        value_pairs = coo.values()[order].reshape(self.num_cols, 2)
+        row_pairs = indices[0].index_select(0, order).reshape(self.num_cols, 2)
+        value_pairs = coo.values().index_select(0, order).reshape(self.num_cols, 2)
         self._incidence_data = (row_pairs, value_pairs)
         return self._incidence_data
 

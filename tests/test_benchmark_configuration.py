@@ -395,3 +395,22 @@ def test_plot_includes_setup_and_rejects_partial_runs(tmp_path):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="Incomplete comparison"):
         measurements(path)
+
+
+def test_small_benchmark_checks_order_and_full_multiplicity(monkeypatch):
+    from benchmark import small
+
+    queries = [(0, 0, 1), (0, 1, 1)]
+    reference = [[0.0, 2.0, 2.0], [0.0, 2.0, 2.0]]
+    batches = [("path", {}, queries, reference)]
+    rows = [(*q, list(values)) for q, values in zip(queries, reference, strict=True)]
+    obj = SimpleNamespace(device=torch.device("cpu"), spectra=lambda request_list: rows)
+    monkeypatch.setattr(small, "generate_dataset", lambda **kwargs: {"complex": obj})
+    assert small.measure(batches, "cpu") >= 0
+    rows.reverse()
+    with pytest.raises(ValueError, match="order"):
+        small.measure(batches, "cpu")
+    rows.reverse()
+    rows[0][3].pop()
+    with pytest.raises(AssertionError):
+        small.measure(batches, "cpu")

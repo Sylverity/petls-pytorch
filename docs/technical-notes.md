@@ -256,7 +256,14 @@ a nullspace basis. All operator products, block operations, and CG iterations
 remain on the selected device. This is not shift-invert or randomized spectral
 compression.
 
-For persistent queries the operator is a sparse base minus `C.T @ pinv(D) @ C`.
+For a persistent query, a chain with coefficients `x` must satisfy
+`B_future @ x = 0`, where the rows of `B_future` enter after scale `a` and
+by scale `b`. When all stored entries in those rows are ±1, any row with
+one entry forces its coefficient to zero. The solver removes those columns
+before forming the Gram matrix. It repeats this step up to 16 times, then
+solves the remaining constraints. A non-unit entry disables this reduction.
+
+The persistent operator is a sparse base minus `C.T @ pinv(D) @ C`.
 Only the active eliminated block `D` is dense; a Cholesky inverse is used when
 positive definite, otherwise a Hermitian pseudoinverse. The complete persistent
 Laplacian is never materialized on the large-problem path.
@@ -284,11 +291,33 @@ keeps its earlier semantics. Its persistent Schur complements can become dense;
 allocation guards count both final and intermediate matrices. Its legacy sparse
 ordinary solver uses SciPy on CPU. These explicit APIs do not select the new
 partial path through `set_eigs_algorithm()`.
-With automatic placement on a CUDA system, `get_L()` builds matrices up to
-256 rows on CPU using boundary mirrors. For matrices with 2–512 rows the
-full dense solvers use CPU and return results to CUDA. Explicit CUDA selection
-skips both shortcuts. The partial solver always uses the selected device for
-its eigensolve, including its small complete solve.
+
+With automatic placement on a CUDA system, `get_L()` builds matrices with
+up to 512 output rows using CPU boundary mirrors and returns a CUDA tensor.
+The built-in full solvers use CPU for 2–512 rows. A one-row matrix needs
+only its diagonal. Full spectral queries can keep the matrix on CPU until
+a caller needs a device tensor, such as the eigenvectors from `eigenpairs()`.
+Explicit CUDA keeps dense construction and eigensolves on the GPU. Partial
+eigensolves always use the selected device, including small complete solves.
+
+### Batching small full spectra
+
+Pass a list of `(dim, a, b)` triples to `spectra(request_list=...)`. The
+default full solver processes up to 16 consecutive requests at a time.
+Windows with at least three matrices of 2–512 rows qualify when their
+combined dense input fits `max_matrix_bytes`. The individual construction
+guards still apply. Flipped, verbose, sparse and custom solves run sequentially.
+
+- Explicit CUDA groups equal sizes for batched eigenvalue solves. Profile
+  rows share the group's solve duration equally.
+- CPU and automatic placement can overlap assembly with up to four independent
+  CPU solves when a matrix has at least 64 rows. The worker limit accounts
+  for the visible CPUs and PyTorch intra-op thread count. A single intra-op
+  thread or insufficient capacity keeps the sequential path. Overlapping
+  profile durations can sum to more than wall time.
+
+The output and profile retain the input order. For end-to-end timing, measure
+the entire call and synchronize CUDA before starting and stopping the timer.
 
 ### Understanding incomplete results
 
@@ -313,7 +342,7 @@ full and partial summaries, trajectories and participation.
 ## Benchmarks
 
 The [README](../README.md#performance) gives the standard comparison command.
-The [benchmark report](benchmarks-2026-12-17.md#method-and-reproduction)
+The [benchmark report](benchmarks-2026-12-18.md#method-and-reproduction)
 covers workloads, validation, memory measurements, plots and reproduction.
 
 For a single solver or a custom workload, run the benchmark CLI. It defaults

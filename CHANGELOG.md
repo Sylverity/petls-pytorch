@@ -19,6 +19,7 @@
 
 - All complexes now default to double precision to better resolve small eigenvalues.
 - Summaries flag uncertain spectral gaps and distinguish lower bounds from exact counts.
+- Batches of small full spectra run faster on CPU and CUDA.
 - Large sparse problems run faster in benchmarks. Long sweeps use less memory.
 - Estimate Rips size before construction. Rips and directed flag complexes now have
   an adjustable limit of two million simplices.

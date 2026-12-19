@@ -23,52 +23,53 @@ harmonic localization on CPU and CUDA with PyTorch.
 
 ## Performance
 
-On a **10,900-row Alpha 2-Laplacian**, `positive_spectrum()` took **1.05 s on
-CUDA** and **1.32 s on CPU** for eight positive modes, including complex
-construction. Computing every eigenvalue took **7.12 s on CUDA** and **13.15 s
-on CPU**. The eight approximate CUDA values matched the full CPU reference
-to within `7e-8` relative error.
+On a **10,900-row Alpha 2-Laplacian**, eight positive modes took **1.29 s
+on CUDA** and **1.37 s on CPU**, including complex construction. The full
+spectrum took **7.38 s on CUDA** and **13.41 s on CPU**. The eight approximate
+CUDA values matched the full CPU reference within `7e-8` relative error.
 
-Use `positive_spectrum()` for a few low modes on large complexes. On the
-10,900-row problem, peak CUDA tensor allocation fell from **5,453 MiB** for
-the full spectrum to **44.5 MiB** for eight modes.
-
-For every eigenvalue, call `spectra()` with the default solver. The full solver
-was faster on both devices in the smaller standard workload. To check eigenvectors
-near zero in a summary, pass `spectral_mode="full"` to `topology_summary()`.
-The full-spectrum timings below exclude those extra checks.
+- **A few modes on a large complex.** Use `positive_spectrum()`. On the
+  10,900-row problem, peak CUDA tensor allocation fell from 5,452.7 MiB
+  for the full spectrum to 44.5 MiB for eight modes.
+- **Every eigenvalue.** Use `spectra()` with the default solver. For
+  eigenvector checks near zero, pass `spectral_mode="full"` to
+  `topology_summary()`. The timings below exclude those extra checks.
+- **Many small matrices.** Pass queries together with `spectra(request_list=...)`.
+  For 40 full spectra with 2–512 rows, automatic placement took **95 ms**
+  versus 230 ms before optimization. Explicit CPU took 98 ms and explicit
+  CUDA took 278 ms. These six-run medians exclude complex setup. CPU
+  and automatic placement used up to four concurrent solves.
 
 | Workload | CPU, up to 8 modes | CUDA, up to 8 modes | CPU, full | CUDA, full |
 |---|---:|---:|---:|---:|
-| Standard · 78 queries · up to 2,377 rows | 3.58 s | 2.69 s | 3.36 s | 2.11 s |
-| Mixed · 48 queries · up to 5,990 rows | 6.25 s | 5.76 s | 11.56 s | 5.40 s |
-| Persistent · 2 queries · up to 7,455 rows | 2.26 s | 2.58 s | 7.05 s | 3.48 s |
-| Large · 1 ordinary query · 10,900 rows | 1.32 s | 1.05 s | 13.15 s | 7.12 s |
+| Standard · 78 queries · up to 2,377 rows | 2.92 s | 2.47 s | 2.71 s | 1.88 s |
+| Mixed · 48 queries · up to 5,990 rows | 5.21 s | 5.48 s | 10.36 s | 5.20 s |
+| Persistent · 2 queries · up to 7,455 rows | 2.26 s | 2.74 s | 6.99 s | 3.52 s |
+| Large · 1 ordinary query · 10,900 rows | 1.37 s | 1.29 s | 13.41 s | 7.38 s |
 
-Each time is the median of three runs after one warmup, from point generation
-through result processing. We used PyTorch 2.15.0 in `float64` under WSL2 with
-four i7-13700K threads and an RTX 4070 Ti. The full CUDA timings include
-small-matrix CPU solves, now available with `device_type="auto"`. All 1,548
-requests completed, including 387 full CPU references.
+These medians cover point generation through result processing, one request
+at a time, over three runs after one warmup. All 1,548 measured requests
+passed validation. We used PyTorch 2.15.0 in `float64` under WSL2 with four
+intra-op threads on an i7-13700K and an RTX 4070 Ti. Explicit CUDA keeps
+the dense solves on the GPU.
 
-**One million rows.** On 100,000 disjoint ten-vertex paths, a warm query for
-eight positive modes took **2.94 s on CUDA** and **34.93 s on CPU**, excluding
-construction. All eight matched the analytic spectrum. The solver took 23
-iterations on this block-diagonal graph with repeated eigenvalues. A connected
-graph with closely spaced eigenvalues may take many more.
+**One million rows.** A warm query for eight positive modes on 100,000
+disjoint ten-vertex paths took **3.00 s on CUDA** and **37.16 s on CPU**,
+excluding setup. All eight matched the analytic spectrum. Repeated components
+favor fast convergence. A connected graph with tightly spaced eigenvalues
+can take many more iterations.
 
-The [December 17, 2026 benchmark report](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-12-17.md)
-includes the [timing chart](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/benchmarks-2026-12-17.png),
-repeat ranges, memory use, accuracy checks and comparisons with the previous
-implementation.
+The [December 18 benchmark report](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-12-18.md)
+includes the [timing chart](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/benchmarks-2026-12-18.png),
+repeat ranges, memory use, accuracy checks and before-and-after measurements.
 
-Run the standard workload from the repository root. The benchmark requests
-CPU and CUDA explicitly, so the CUDA runs now keep small dense solves on GPU.
+Run the standard workload, then use its CPU reference to check small batches.
 
 ```bash
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-  uv run --locked --extra benchmark python -m benchmark.compare --preset standard \
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+uv run --locked --extra benchmark python -m benchmark.compare --preset standard \
   --threads 4 --warmups 1 --repeats 3 --output-dir benchmark-results/standard
+uv run --locked --extra benchmark python -m benchmark.small
 ```
 
 ## Install
@@ -232,11 +233,11 @@ limits allow. Larger problems iterate in the range of the Laplacian until
 the modes meet the residual tolerance or the solver hits its iteration limit.
 This skips the kernel, so range solves leave nullity unknown.
 
-**Full spectra.** Explicit CUDA keeps dense Laplacian construction and the
-built-in dense eigensolvers on the GPU. In `"auto"` mode on a CUDA system,
-`get_L()` builds matrices up to 256 rows on CPU and the full solvers use
-CPU for 2–512 rows. Both return tensors to the GPU. These shortcuts apply
-to full solves only. Geometry, indexing and Gudhi persistence use CPU.
+**Full spectra.** Explicit CUDA keeps dense construction and built-in dense
+solvers on the GPU. With automatic placement on a CUDA system, `get_L()`
+builds matrices up to 512 rows on CPU and returns a CUDA tensor. Small
+full solves stay on CPU until a device tensor is needed. Geometry, boundary
+indexing and Gudhi persistence use CPU.
 
 **Single-scale queries.** Complexes without a simplex tree, including
 `dFlag` and sheaf complexes, use the full summary path and infer Betti

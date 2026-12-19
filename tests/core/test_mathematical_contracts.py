@@ -212,3 +212,75 @@ def test_triangle_hodge_spectrum_is_independent_of_simplex_orientation(dimension
         positive = [value for value in expected if value > 0]
         np.testing.assert_allclose(complex_.nonzero_spectra(dimension, a, b), positive, atol=1e-12)
         assert complex_.topology_summary([dimension], a, b)["betti"][dimension] == expected.count(0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_small_batch_preserves_order_multiplicity_and_profile(tensor_device, dtype):
+    # Paths on 65 and 81 vertices interleave repeated shapes and isolated vertices.
+    edges = np.diff(np.eye(81), axis=0).T
+    graph = Complex(
+        boundaries=[edges],
+        filtrations=[[0] * 65 + [2] * 16, [0] * 32 + [1] * 32 + [2] * 16],
+        dtype=dtype,
+        device=tensor_device,
+    )
+    scales = [1, 2, 0, 2, 0, 1] * 3 + [0, 2]
+    requests = [(0, t, t) for t in scales]
+    responses = graph.spectra(request_list=requests)
+    assert [row[:3] for row in responses] == requests
+    expected_rows = [81 if t == 2 else 65 for t in scales]
+    for (_, a, _, values), rows in zip(responses, expected_rows, strict=True):
+        length = 33 if a == 0 else rows
+        path_values = 2 - 2 * np.cos(np.arange(length) * np.pi / length)
+        expected = np.r_[np.zeros(rows - length), path_values]
+        np.testing.assert_allclose(values, expected, atol=5e-6 if dtype == torch.float32 else 1e-12)
+    profile = graph.profile
+    assert profile.filtration_a == scales
+    assert profile.L_rows == expected_rows
+    assert profile.bettis == [33 if t == 0 else 1 for t in scales]
+    for times in (profile.durations_all, profile.durations_L, profile.durations_eigs):
+        assert len(times) == len(requests)
+        assert np.all(np.asarray(times) >= 0)
+
+    # Falling back to individual requests must still honor the allocation guard.
+    graph.max_matrix_rows = 70
+    with pytest.raises(LaplacianSizeError):
+        graph.spectra(request_list=requests[:3])
+
+
+def test_future_singletons_preserve_generalized_schur_complement(tensor_device):
+    from petls_pytorch.core.low_modes import build_operator
+
+    # The first new row forces column 0 out, then the next forces column 1.
+    # The remaining pair of dependent rows still needs a singular Schur solve.
+    boundary = np.array(
+        [
+            [1, 0, 1, 0, 1],
+            [0, 1, 0, 1, -1],
+            [1, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0],
+            [0, 0, 1, -1, 0],
+            [0, 0, -1, 1, 0],
+            [0, 0, 0, 0, 0],
+        ],
+        dtype=float,
+    )
+    c = Complex(
+        boundaries=[boundary], filtrations=[[0, 0, 1, 1, 1, 1, 1], [1] * 5], device=tensor_device
+    )
+    gram = boundary @ boundary.T
+    expected = gram[:2, :2] - gram[:2, 2:] @ np.linalg.pinv(gram[2:, 2:]) @ gram[2:, :2]
+    np.testing.assert_allclose(c.get_L(0, 0, 1).cpu(), expected, atol=1e-12)
+    op = build_operator(c, 0, 0, 1)
+    assert op.schur_rows == 2
+    np.testing.assert_allclose(
+        op(torch.eye(2, dtype=torch.float64, device=tensor_device)).cpu(), expected, atol=1e-12
+    )
+
+
+def test_incidence_handles_parallel_columns_and_truncated_endpoint(tensor_device):
+    boundary = np.array([[1, 2, 0], [-3, 4, -1], [0, 0, 2]], dtype=float)
+    c = Complex(boundaries=[boundary], filtrations=[[0, 0, 1], [0, 0, 0]], device=tensor_device)
+    for t, rows in [(0, 2), (1, 3)]:
+        sliced = boundary[:rows]
+        np.testing.assert_allclose(c.get_L(0, t, t).cpu(), sliced @ sliced.T)
