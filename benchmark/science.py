@@ -108,7 +108,7 @@ def directed_graph(repeats, n):
             + "\ndim 1\n"
             + "".join(f"{i} {i + 1 if i % 10 != 9 else i - 9} 0\n" for i in range(n))
         )
-        graph, timing = measure(lambda: dFlag(str(path), max_dim=2), "cpu", repeats)
+        graph, timing = measure(lambda: dFlag(str(path), max_dim=2, device="cpu"), "cpu", repeats)
         matrix = graph.get_L_sparse(1, 0)
         np.testing.assert_equal(matrix.nnz, 3 * n)
         np.testing.assert_allclose(
@@ -120,7 +120,7 @@ def directed_graph(repeats, n):
 
 
 def sweep(repeats):
-    a = Alpha(points=generate_point_cloud("torus", 500, 42), max_dim=3)
+    a = Alpha(points=generate_point_cloud("torus", 500, 42), max_dim=3, device="cpu")
     scales = np.linspace(0, 2, 200)
 
     def sparse_sweep():
@@ -151,12 +151,14 @@ def sweep(repeats):
 
 
 def crystal_frames():
-    from examples.theobromine_crystal.render_demo import build_supercell
+    from examples.theobromine_crystal.render_demo import (
+        build_supercell,
+        molecular_points_and_weights,
+    )
 
     path = Path(__file__).resolve().parents[1] / "examples/theobromine_crystal/7235246.cif"
-    molecules, _ = build_supercell(path, repeats=(4, 5, 1))
-    xyz = np.asarray([m.center for m in molecules])
-    weights = np.asarray([m.radius_of_gyration**2 for m in molecules])
+    molecules = build_supercell(path, repeats=(4, 5, 1))
+    xyz, weights = molecular_points_and_weights(molecules)
     rng = np.random.default_rng(42)
     return [xyz, *(xyz + rng.normal(0, 0.03, xyz.shape) for _ in range(3))], weights
 
@@ -179,7 +181,9 @@ def crystal(device, repeats):
     checked = 0
     for signatures in runs:
         for frame, sig in zip(frames, signatures, strict=True):
-            reference = Alpha(points=frame, weights=weights, max_dim=3, max_alpha_square=18)
+            reference = Alpha(
+                points=frame, weights=weights, max_dim=3, max_alpha_square=18, device="cpu"
+            )
             for q, t in enumerate(scales):
                 for j, d in enumerate(sig.dimensions):
                     values = np.array(reference.nonzero_spectra(d, t, t))[:8]

@@ -2,48 +2,30 @@
 
 ## 1.3.0 - 2026-12-17
 
-### Added
+### Multiscale analysis
 
-- Add multiscale signatures, persistent surfaces, streamed trajectories,
-  Betti-only sweeps, optional localization, CSV, NumPy and PyTorch exports.
-- Add a Rips construction estimate, a default two-million-simplex cap for Rips
-  and directed flags, and bounded filtration caches with explicit eviction.
-- Add analytic graph, weighted-crystal and sparse scaling benchmarks. Measure
-  Alpha cavities with tetrahedra retained and report per-repeat memory.
+- Track Betti numbers, spectra and feature locations across scales and scale pairs.
+- Compute Betti numbers alone for faster sweeps.
+- Analyze trajectories one frame at a time. Export results to CSV, NumPy or PyTorch.
 
-### Fixed
+### CPU and GPU
 
-- Default to float64 and choose a precision-aware zero threshold when omitted.
-  Check dense summary eigenpairs near the kernel before reporting a gap.
-- Use full nullity diagnostics or bounded adaptive recovery for sparse summaries.
-  Unknown totals are reported separately from numerical lower bounds.
-- Avoid dense directed graph and sheaf boundaries. Reuse CPU boundary mirrors,
-  assemble CSR operators directly and use sparse CUDA Gram products on large,
-  sparsely populated boundaries. Retune CPU and CUDA dispatch limits.
+- CUDA is now automatic when available. Choose the CPU or a specific GPU for each
+  complex or trajectory.
+- Explicit GPU selection keeps even small dense solves on the GPU.
+- PyTorch exports follow the complex's device.
 
-### Security
+### Accuracy and performance
 
-- Update the locked filelock version from 4.2.1 to 4.3.2 to address 30
-  Dependabot alerts affecting the PyTorch dependency tree.
-- Update setuptools to 84.2.1, which includes the security fixes in 84.1.0.
-- Require Pillow 13.0.0 or newer and update the lockfile to remove the vulnerable
-  image codecs; require certifi 2026.10.19 or newer for release tooling to remove
-  compromised emSign certificate authorities. These two updates were approved
-  as an exception to the usual 14-day release cooldown.
-- Audit all dependency extras in CI and scheduled security runs, and document
-  private vulnerability reporting.
+- All complexes now default to double precision to better resolve small eigenvalues.
+- Summaries flag uncertain spectral gaps and distinguish lower bounds from exact counts.
+- Large sparse problems run faster in benchmarks. Long sweeps use less memory.
+- Estimate Rips size before construction. Rips and directed flag complexes now have
+  an adjustable limit of two million simplices.
 
-### Changed
+### Compatibility
 
-- Refresh locked dependencies including PyTorch, NumPy, SciPy, pandas, Matplotlib,
-  certifi, pytest, pytest-benchmark, Ruff, and mypy.
-- Use uv 0.13.12 in CI, security, and release workflows. Update the pinned
-  Python setup, uv setup, dependency review, CodeQL, and PyPI publishing actions.
-- Add generated weighted directed-graph tests for the dFlag parser and simplex
-  enumeration, checked against the existing brute-force reference.
-
-- Raise the minimum Python version to 3.11 because patched Pillow 13 no longer
-  supports Python 3.10. Python 3.11–3.14 remain supported.
+- Python 3.11–3.14 remain supported. Python 3.10 support ended to allow security updates.
 
 ## 1.2.0 - 2026-10-08
 

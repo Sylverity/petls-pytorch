@@ -108,7 +108,7 @@ def unwrap_molecule(
     return unwrapped
 
 
-def build_supercell(path: Path, repeats: tuple[int, int, int]) -> tuple[list[Molecule], np.ndarray]:
+def build_supercell(path: Path, repeats: tuple[int, int, int]) -> list[Molecule]:
     """Expand the asymmetric unit and keep every molecule geometrically whole."""
     block = gemmi.cif.read_file(str(path)).sole_block()
     cell = gemmi.UnitCell(
@@ -169,14 +169,7 @@ def build_supercell(path: Path, repeats: tuple[int, int, int]) -> tuple[list[Mol
                 molecules.extend(
                     Molecule(m.kind, m.elements, m.coordinates + shift) for m in unit_cell_molecules
                 )
-    vectors = cartesian(
-        cell,
-        np.asarray(
-            [[repeats[0], 0, 0], [0, repeats[1], 0], [0, 0, repeats[2]]],
-            dtype=float,
-        ),
-    )
-    return molecules, vectors
+    return molecules
 
 
 def flatten_crystal(
@@ -224,18 +217,10 @@ def choose_harmonic_feature(
     return max(ranked, key=lambda item: item[0])[1] if ranked else []
 
 
-def prepare_topology(molecules: list[Molecule]):
+def molecular_points_and_weights(molecules: list[Molecule]) -> tuple[np.ndarray, np.ndarray]:
     points = np.asarray([molecule.center for molecule in molecules])
     weights = np.asarray([molecule.radius_of_gyration**2 for molecule in molecules])
-    alpha = petls_pytorch.Alpha(
-        points=points,
-        weights=weights,
-        point_labels=[f"{m.kind}:{i}" for i, m in enumerate(molecules)],
-        max_dim=3,
-        max_alpha_square=18.0,
-        dtype="float64",
-    )
-    return points, weights, alpha
+    return points, weights
 
 
 def rotation_matrix(angle: float) -> np.ndarray:
@@ -473,8 +458,16 @@ def render(
     frames: int,
     fps: int,
 ) -> None:
-    molecules, _ = build_supercell(input_path, repeats=(4, 5, 1))
-    points, _, alpha = prepare_topology(molecules)
+    molecules = build_supercell(input_path, repeats=(4, 5, 1))
+    points, weights = molecular_points_and_weights(molecules)
+    alpha = petls_pytorch.Alpha(
+        points=points,
+        weights=weights,
+        point_labels=[f"{m.kind}:{i}" for i, m in enumerate(molecules)],
+        max_dim=3,
+        max_alpha_square=18.0,
+        dtype="float64",
+    )
     # Begin after every weighted vertex has entered, so the story starts with
     # 160 separate molecular components rather than an empty complex.
     curve_scales = np.linspace(-4.80, 15.65, 220)

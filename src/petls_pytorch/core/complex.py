@@ -8,6 +8,7 @@ get_L, get_up, get_down, spectra, and eigenpairs.
 
 from __future__ import annotations
 
+from itertools import combinations_with_replacement, pairwise
 import logging
 import warnings
 from dataclasses import dataclass
@@ -17,7 +18,9 @@ import numpy as np
 import torch
 
 from petls_pytorch._config import resolve_device, resolve_dtype
+from petls_pytorch.core.eigenvalues import EIGENVALUE_ORDERS, summarize_eigenvalues
 from petls_pytorch.core.filtered_boundary import FilteredBoundaryMatrix
+from petls_pytorch.core.laplacian import _laplacian_rows
 from petls_pytorch.core.profile import Profile
 
 
@@ -54,8 +57,9 @@ class Complex:
         Must satisfy len(filtrations) == len(boundaries) + 1.
         ``boundaries`` and ``filtrations`` must be supplied together unless a
         ``simplex_tree`` is provided to supply the omitted data.
-    device : torch.device, optional
-        Override global device.
+    device_type : str or torch.device, optional
+        Choose "cpu", "cuda", "cuda:N" or "auto" (CUDA when available).
+        The existing device argument accepts the same choices. Supply only one.
     """
 
     def __init__(
@@ -73,8 +77,12 @@ class Complex:
         on_oversize: str = "raise",
         boundary_sign_convention: str = "python",
         _minimum_dimension: int = 0,
+        *,
+        device_type: torch.device | str | None = None,
     ):
-        self.device = resolve_device(device)
+        self.device = resolve_device(device, device_type=device_type)
+        selection = device_type if device_type is not None else device
+        self._auto_device = selection is None or selection == "auto"
         self.dtype = resolve_dtype(dtype)
         if zero_rtol is None:
             # Single precision roundoff can exceed the historical 1e-7 threshold.
@@ -96,25 +104,17 @@ class Complex:
         self._flipped = False
         self._logger = logging.getLogger(__name__)
 
-        self.top_dim: int = 0
-        self._boundary_top_dim: int = 0
-        self.filtered_boundaries: List[FilteredBoundaryMatrix] = []
-        self.profile = Profile(
-            zero_atol=self.zero_atol,
-            zero_rtol=self.zero_rtol,
-            device=self.device,
-        )
-        self.simplex_tree: Any = None
-        self.simplices_by_dimension: list[list[tuple[int, ...]]] = []
-        self.simplex_filtrations: list[list[float]] = []
-        self.simplex_to_index: list[dict[tuple[int, ...], int]] = []
-        self.point_labels: list[Hashable] | None = None
-        self.simplex_labels_by_dimension: list[list[tuple[Hashable, ...]]] | None = None
-        self._persistence_computed = False
+        self.top_dim: int
+        self._boundary_top_dim: int
+        self.filtered_boundaries: List[FilteredBoundaryMatrix]
+        self.simplex_tree: Any
+        self.simplices_by_dimension: list[list[tuple[int, ...]]]
+        self.simplex_filtrations: list[list[float]]
+        self.simplex_to_index: list[dict[tuple[int, ...], int]]
+        self.point_labels: list[Hashable] | None
+        self.simplex_labels_by_dimension: list[list[tuple[Hashable, ...]]] | None
 
-        self._eigs_algorithm: str | Callable = "eigvalsh"
-        self._num_eigenvalues: int = 10
-        self._eigenvalue_order: str = "SM"
+        self._eigs_algorithm: str | Callable
 
         if simplex_tree is None and (boundaries is None) != (filtrations is None):
             raise ValueError("boundaries and filtrations must be provided together")
@@ -139,10 +139,7 @@ class Complex:
         if boundaries is not None and filtrations is not None:
             self.set_boundaries_filtrations(boundaries, filtrations)
         else:
-            # Empty complex — user will set later
-            self.filtered_boundaries = []
-            self.top_dim = 0
-            self._boundary_top_dim = 0
+            self._reset_boundaries([], [])
 
         if simplex_tree is not None:
             self.simplex_tree = simplex_tree
@@ -152,6 +149,11 @@ class Complex:
             ]
 
         self.set_eigs_algorithm(eigs_algorithm)
+
+    @property
+    def device_type(self) -> str:
+        """Resolved backend ("cpu" or "cuda"). The device attribute includes the GPU index."""
+        return self.device.type
 
     @property
     def verbose(self) -> bool:
@@ -234,14 +236,22 @@ class Complex:
             )
             filtered_boundaries.append(fbm)
 
+        self._reset_boundaries(
+            filtered_boundaries, [list(map(float, values)) for values in filtrations]
+        )
+
+    def _reset_boundaries(
+        self, filtered_boundaries: list[FilteredBoundaryMatrix], filtrations: list[list[float]]
+    ) -> None:
+        """Reset all data tied to the previous filtration together."""
         self.filtered_boundaries = filtered_boundaries
-        self._boundary_top_dim = len(boundaries)
+        self._boundary_top_dim = max(0, len(filtered_boundaries) - 1)
         self.top_dim = self._boundary_top_dim
         self.simplex_tree = None
         self._persistence_computed = False
         self.simplices_by_dimension = []
         self.simplex_to_index = []
-        self.simplex_filtrations = [list(map(float, values)) for values in filtrations]
+        self.simplex_filtrations = filtrations
         self.point_labels = None
         self.simplex_labels_by_dimension = None
         self.profile = Profile(
@@ -294,22 +304,14 @@ class Complex:
             raise ValueError("algorithm must be 'eigvalsh', 'sparse', or a callable")
         if num_eigenvalues < 1:
             raise ValueError("num_eigenvalues must be positive")
-        if eigenvalue_order not in {"SM", "SA", "LM", "LA", "BE"}:
+        if eigenvalue_order not in EIGENVALUE_ORDERS:
             raise ValueError("eigenvalue_order must be one of 'SM', 'SA', 'LM', 'LA', or 'BE'")
         self._eigs_algorithm = algorithm
         self._num_eigenvalues = num_eigenvalues
         self._eigenvalue_order = eigenvalue_order
 
     def _laplacian_rows(self, dim: int, scale: float) -> int:
-        if dim < 0:
-            raise ValueError("dim must be non-negative")
-        if dim > self.top_dim or dim >= len(self.filtered_boundaries):
-            return 0
-        if dim == 0:
-            if len(self.filtered_boundaries) == 1:
-                return self.filtered_boundaries[0].index_of_filtration(True, scale) + 1
-            return self.filtered_boundaries[1].index_of_filtration(False, scale) + 1
-        return self.filtered_boundaries[dim].index_of_filtration(True, scale) + 1
+        return _laplacian_rows(dim, scale, self.filtered_boundaries, self.top_dim)
 
     def estimate_laplacian(self, dim: int, a: float, b: float | None = None) -> dict[str, Any]:
         """Bound the largest individual dense construction matrix, not total RAM.
@@ -622,7 +624,6 @@ class Complex:
         recover_kernel: bool = False,
     ) -> _SparseEigenpairsResult:
         from petls_pytorch.core.eigenvalues import (
-            EIGENVALUE_ORDERS,
             eigenvalue_indices,
             select_eigenpairs,
         )
@@ -763,26 +764,6 @@ class Complex:
         )
         return _SparseEigenpairsResult(values, selected_vectors, diagnostics)
 
-    def _sparse_ordinary_eigenpairs(
-        self,
-        dim: int,
-        scale: float,
-        num_eigenvalues: int | None = None,
-        return_eigenvectors: bool = False,
-        augment_for_betti: bool = True,
-        eigenvalue_order: str | None = None,
-    ):
-        result = self._sparse_ordinary_eigenpairs_result(
-            dim,
-            scale,
-            num_eigenvalues,
-            augment_for_betti,
-            eigenvalue_order,
-        )
-        if return_eigenvectors:
-            return result.values, result.vectors
-        return result.values
-
     def ordinary_spectrum(
         self,
         dim: int,
@@ -791,13 +772,13 @@ class Complex:
         eigenvalue_order: str | None = None,
     ) -> list[float]:
         """Return a selected ordinary Hodge spectrum via a sparse path."""
-        values = self._sparse_ordinary_eigenpairs(
+        result = self._sparse_ordinary_eigenpairs_result(
             dim,
             scale,
             num_eigenvalues,
             eigenvalue_order=eigenvalue_order,
         )
-        return cast(list[float], np.asarray(values, dtype=np.float64).tolist())
+        return cast(list[float], result.values.tolist())
 
     def get_L(self, dim: int, a: float, b: float) -> torch.Tensor:
         """Get persistent Laplacian matrix L^{dim}(a,b) as dense tensor."""
@@ -812,6 +793,7 @@ class Complex:
             self.top_dim,
             self.device,
             self.dtype,
+            auto_device=self._auto_device,
         )
 
     def get_L_top_dim_flipped(self, a: float) -> torch.Tensor:
@@ -890,13 +872,28 @@ class Complex:
                 num_eigenvalues=self._num_eigenvalues,
                 which=self._eigenvalue_order,
             )
-        return cast(torch.Tensor, solve_eigenvalues(L, algorithm=algorithm))
+        return cast(
+            torch.Tensor, solve_eigenvalues(L, algorithm=algorithm, auto_device=self._auto_device)
+        )
 
     def _solve_eigenpairs(self, L: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Dispatch to eigenpair solver."""
         from petls_pytorch.core.eigenvalues import solve_eigenpairs
 
-        return solve_eigenpairs(L, algorithm="eigh")
+        return solve_eigenpairs(L, algorithm="eigh", auto_device=self._auto_device)
+
+    def _spectral_requests(self, dim, a, b, request_list, allpairs):
+        if dim is not None and a is not None and b is not None:
+            return [(dim, a, b)]
+        if dim is not None or a is not None or b is not None:
+            raise ValueError("dim, a, and b must be provided together")
+        if request_list is not None:
+            return [(int(r[0]), float(r[1]), float(r[2])) for r in request_list]
+        dims = list(range(self.top_dim + 1))
+        filtrations = self.get_all_filtrations()
+        if allpairs:
+            return self.filtration_list_to_spectra_request_allpairs(filtrations, dims)
+        return self.filtration_list_to_spectra_request(filtrations, dims)
 
     def spectra(
         self,
@@ -927,53 +924,27 @@ class Complex:
             If request_list or no args passed: [(dim, a, b, eigenvalues), ...]
         """
         # Scalar and batch calls have distinct, stable return types.
-        single_query = dim is not None and a is not None and b is not None
-        provided_query_args = sum(value is not None for value in (dim, a, b))
-        if provided_query_args not in {0, 3}:
-            raise ValueError("dim, a, and b must be provided together")
-        if dim is not None and a is not None and b is not None:
-            requests = [(dim, a, b)]
-        elif request_list is not None:
-            requests = [(int(r[0]), float(r[1]), float(r[2])) for r in request_list]
-        else:
-            dims = list(range(self.top_dim + 1))
-            filtrations = self.get_all_filtrations()
-            if allpairs:
-                requests = self.filtration_list_to_spectra_request_allpairs(filtrations, dims)
-            else:
-                requests = self.filtration_list_to_spectra_request(filtrations, dims)
-
+        requests = self._spectral_requests(dim, a, b, request_list, allpairs)
         responses = []
         for d, fa, fb in requests:
             if fb < fa:
                 raise ValueError("b must be greater than or equal to a")
             self.profile.start_all()
 
-            # Edge case: no 1-simplices and dim == 0
+            l_rows = self._laplacian_rows(d, fa)
             if d == 0 and len(self.filtered_boundaries) == 1:
-                betti0 = self.filtered_boundaries[0].index_of_filtration(True, fa) + 1
-                eigs_list = [0.0] * betti0
+                # Isolated vertices have a zero spectrum regardless of the solver.
+                eigs_list = [0.0] * l_rows
                 self.profile.durations_L.append(0.0)
                 self.profile.durations_eigs.append(0.0)
                 self.profile.stop_all()
-                self.profile.dims.append(d)
-                self.profile.filtration_a.append(fa)
-                self.profile.filtration_b.append(fb)
-                self.profile.L_rows.append(betti0)
-                self.profile.bettis.append(betti0)
-                self.profile.lambdas.append(0.0)
+                self.profile._record(d, fa, fb, l_rows, l_rows, 0.0)
                 responses.append((d, fa, fb, eigs_list))
                 continue
 
-            # Determine matrix size for profiling, including dimensions above
-            # the complex where the spectrum is empty.
-            l_rows = self._laplacian_rows(d, fa)
-            self.profile.L_rows.append(l_rows)
-
             self.profile.start_L()
-            use_sparse_ordinary = self._eigs_algorithm == "sparse" and fa == fb
-            use_flipped_top_dim = False
-            if use_sparse_ordinary:
+            structural_zeros = 0
+            if self._eigs_algorithm == "sparse" and fa == fb:
                 # Construction and solve happen together inside SciPy's sparse
                 # operator path; no dense Laplacian is created.
                 self.profile.stop_L()
@@ -981,27 +952,18 @@ class Complex:
                 eigs_list = self.ordinary_spectrum(d, fa, self._num_eigenvalues)
                 self.profile.stop_eigs()
             else:
-                # Flipping preserves the nonzero spectrum, but not the kernel
-                # dimension. It is therefore safe only for the complete
-                # eigvalsh solve, and only for the actual top boundary where
-                # there is no higher-dimensional up-Laplacian term.
-                can_flip_top_dim = (
+                # Only a complete solve on the actual top boundary can restore
+                # the structural zeros lost by flipping B.T @ B to B @ B.T.
+                if (
                     self.flipped
                     and self._eigs_algorithm == "eigvalsh"
                     and d == self.top_dim
-                    and d + 1 >= len(self.filtered_boundaries)
-                )
-                if can_flip_top_dim:
-                    fbm = self.filtered_boundaries[self.top_dim]
-                    boundary_rows = fbm.index_of_filtration(False, fa) + 1
-                    boundary_columns = fbm.index_of_filtration(True, fa) + 1
-                    use_flipped_top_dim = boundary_rows < boundary_columns
-                    if use_flipped_top_dim:
-                        L = self.get_L_top_dim_flipped(fa)
-                    else:
-                        L = self.get_L(d, fa, fb)
-                else:
-                    L = self.get_L(d, fa, fb)
+                    and d > 0
+                    and d + 1 == len(self.filtered_boundaries)
+                ):
+                    rows = self.filtered_boundaries[d].index_of_filtration(False, fa) + 1
+                    structural_zeros = max(0, l_rows - rows)
+                L = self.get_L_top_dim_flipped(fa) if structural_zeros else self.get_L(d, fa, fb)
                 self.profile.stop_L()
 
                 if L.numel() == 0:
@@ -1015,22 +977,11 @@ class Complex:
 
             self.profile.stop_all()
 
-            # Complete eigvalsh on B @ B.T omits only the structural kernel
-            # contributed by extra columns of B. Restore those columns so the
-            # result represents the true B.T @ B Laplacian dimension.
-            if use_flipped_top_dim:
-                fbm = self.filtered_boundaries[self.top_dim]
-                B = fbm.submatrix_at_filtration(fa)
-                m, n = B.shape
-                structural_zeros = max(0, n - m)
+            if structural_zeros:
                 eigs_list = [0.0] * structural_zeros + sorted(eigs_list)
 
             betti, lam = self.eigenvalues_summarize(eigs_list)
-            self.profile.dims.append(d)
-            self.profile.filtration_a.append(fa)
-            self.profile.filtration_b.append(fb)
-            self.profile.bettis.append(betti)
-            self.profile.lambdas.append(lam)
+            self.profile._record(d, fa, fb, l_rows, betti, lam)
 
             if self.verbose:
                 self._logger.debug(
@@ -1044,7 +995,7 @@ class Complex:
 
             responses.append((d, fa, fb, eigs_list))
 
-        if single_query and len(responses) == 1:
+        if dim is not None:
             return responses[0][3]
         return responses
 
@@ -1076,34 +1027,15 @@ class Complex:
         list[tuple]
             If request_list or no args passed: [(dim, a, b, eigenvalues, eigenvectors), ...]
         """
-        single_query = dim is not None and a is not None and b is not None
-        provided_query_args = sum(value is not None for value in (dim, a, b))
-        if provided_query_args not in {0, 3}:
-            raise ValueError("dim, a, and b must be provided together")
-        if dim is not None and a is not None and b is not None:
-            requests = [(dim, a, b)]
-        elif request_list is not None:
-            requests = [(int(r[0]), float(r[1]), float(r[2])) for r in request_list]
-        else:
-            dims = list(range(self.top_dim + 1))
-            filtrations = self.get_all_filtrations()
-            if allpairs:
-                requests = self.filtration_list_to_spectra_request_allpairs(filtrations, dims)
-            else:
-                requests = self.filtration_list_to_spectra_request(filtrations, dims)
-
+        requests = self._spectral_requests(dim, a, b, request_list, allpairs)
         responses = []
         for d, fa, fb in requests:
             L = self.get_L(d, fa, fb)
-            if L.numel() == 0:
-                vals = torch.empty(0, device=L.device, dtype=L.dtype)
-                vecs = torch.empty(0, 0, device=L.device, dtype=L.dtype)
-            else:
-                vals, vecs = self._solve_eigenpairs(L)
+            vals, vecs = self._solve_eigenpairs(L)
             vals_list = vals.cpu().tolist()
             responses.append((d, fa, fb, vals_list, vecs))
 
-        if single_query and len(responses) == 1:
+        if dim is not None:
             return responses[0][3], responses[0][4]
         return responses
 
@@ -1113,21 +1045,7 @@ class Complex:
     ) -> Tuple[int, float]:
         """Compute ``(nullity, least_nonzero)`` with object-local tolerances."""
 
-        eigenvalue_array = (
-            eigenvalues.cpu().numpy()
-            if isinstance(eigenvalues, torch.Tensor)
-            else np.array(eigenvalues)
-        )
-
-        if eigenvalue_array.size == 0:
-            return 0, 0.0
-        scale = float(np.max(np.abs(eigenvalue_array)))
-        tol = self.zero_atol + self.zero_rtol * scale
-        absolute = np.abs(eigenvalue_array)
-        betti = int(np.sum(absolute <= tol))
-        nonzeros = absolute[absolute > tol]
-        least = float(nonzeros.min()) if len(nonzeros) > 0 else 0.0
-        return betti, least
+        return summarize_eigenvalues(eigenvalues, self.zero_atol, self.zero_rtol)
 
     def _zero_tolerance(self, eigenvalues: Sequence[float] | np.ndarray) -> float:
         values = np.asarray(eigenvalues, dtype=np.float64)
@@ -1831,7 +1749,7 @@ class Complex:
         from petls_pytorch.core.eigenvalues import solve_eigenvalues
 
         L = self.get_L(dim, a, b)
-        values = solve_eigenvalues(L)
+        values = solve_eigenvalues(L, auto_device=self._auto_device)
         values_np = values.detach().cpu().numpy()
         tolerance = self._zero_tolerance(values_np)
 
@@ -1906,46 +1824,26 @@ class Complex:
         least nonzero eigenvalues for every dimension, matching the original
         PETLS format.
         """
-        top_dim = self.top_dim
-        items_per_line = 2 + 2 * (top_dim + 1)
-
-        unique_pairs: list[tuple[float, float]] = []
-        pair_index: dict[tuple[float, float], int] = {}
+        count = self.top_dim + 1
+        rows: dict[tuple[float, float], list[float]] = {}
         for item in spectra_list:
-            if isinstance(item, (list, tuple)) and len(item) >= 4:
-                a, b = float(item[1]), float(item[2])
-                pair = (a, b)
-                if pair not in pair_index:
-                    pair_index[pair] = len(unique_pairs)
-                    unique_pairs.append(pair)
-
-        output_lines = []
-        for a, b in unique_pairs:
-            line = [0.0] * items_per_line
-            line[0] = a
-            line[1] = b
-            output_lines.append(line)
-
-        for item in spectra_list:
-            if isinstance(item, (list, tuple)) and len(item) >= 4:
-                dim = int(item[0])
-                a, b = float(item[1]), float(item[2])
-                eigs = item[3]
-                betti, lam = self.eigenvalues_summarize(eigs)
-                idx = pair_index[(a, b)]
-                output_lines[idx][2 + dim] = float(betti)
-                output_lines[idx][3 + top_dim + dim] = float(lam)
+            if not isinstance(item, (list, tuple)) or len(item) < 4:
+                continue
+            dim = int(item[0])
+            pair = float(item[1]), float(item[2])
+            if pair not in rows:
+                rows[pair] = [*pair] + [0.0] * (2 * count)
+            betti, gap = self.eigenvalues_summarize(item[3])
+            rows[pair][2 + dim] = float(betti)
+            rows[pair][2 + count + dim] = gap
 
         with open(f"{file_prefix}_spectra_summary.txt", "w") as fh:
-            header = ["a", "b"]
-            for d in range(top_dim + 1):
-                header.append(f"betti_{d}")
-            for d in range(top_dim + 1):
-                header.append(f"lambda_{d}")
+            header = ["a", "b"] + [
+                f"{key}_{d}" for key in ("betti", "lambda") for d in range(count)
+            ]
             fh.write("\t".join(header) + "\n")
-
-            for line in output_lines:
-                fh.write("\t".join(str(x) for x in line) + "\n")
+            for row in rows.values():
+                fh.write("\t".join(map(str, row)) + "\n")
 
     def time_to_csv(self, filename: str) -> None:
         """Store profiling data to a CSV file."""
@@ -1984,28 +1882,15 @@ class Complex:
         """Generate (dim, a, b) for successive filtrations."""
         if not filtrations:
             return []
-        requests = []
-        for i in range(len(filtrations) - 1):
-            a, b = filtrations[i], filtrations[i + 1]
-            for dim in dims:
-                requests.append((dim, a, b))
-        # Final (a, a) case
-        a = filtrations[-1]
-        for dim in dims:
-            requests.append((dim, a, a))
-        return requests
+        pairs = pairwise([*filtrations, filtrations[-1]])
+        return [(dim, a, b) for a, b in pairs for dim in dims]
 
     def filtration_list_to_spectra_request_allpairs(
         self, filtrations: List[float], dims: List[int]
     ) -> List[Tuple[int, float, float]]:
         """Generate (dim, a, b) for all filtration pairs with b >= a."""
-        requests = []
-        for i in range(len(filtrations)):
-            for j in range(i, len(filtrations)):
-                a, b = filtrations[i], filtrations[j]
-                for dim in dims:
-                    requests.append((dim, a, b))
-        return requests
+        pairs = combinations_with_replacement(filtrations, 2)
+        return [(dim, a, b) for a, b in pairs for dim in dims]
 
     def print_boundaries(self) -> None:
         """Print boundary matrices and their filtrations for debugging."""

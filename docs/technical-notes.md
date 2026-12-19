@@ -19,7 +19,7 @@ alpha = petls_pytorch.Alpha(
     precision="safe",
     max_alpha_square=maximum_scale,
     point_labels=labels,
-    device="cpu",
+    device_type="auto",
     dtype=torch.float64,
 )
 
@@ -161,8 +161,29 @@ Schur-complement calculation and observes the configured allocation guard.
 
 ## Devices, precision, and allocation
 
-- `device` defaults to CPU. Pass `"cuda"` explicitly or `"auto"` to use an
-  available GPU. Settings are object-local.
+Choose `device_type` when constructing a `Complex`, `Alpha`, `Rips`, `dFlag`
+or `PersistentSheafLaplacian`. Each object keeps its selection independently
+of other objects and PyTorch's global settings.
+
+| Selection | Behavior |
+|---|---|
+| `"auto"` or omitted | Select the current CUDA device when available, otherwise CPU. Use the small-matrix shortcuts below. |
+| `"cuda"` | Use PyTorch's current GPU at construction, including for small dense operations. |
+| `"cuda:1"` | Select CUDA device 1. Indices follow PyTorch's visible device numbering. |
+| `"cpu"` | Keep computation and tensors on CPU. |
+
+An unavailable GPU raises an error when requested explicitly. Both
+`device_type=` and the existing `device=` accept strings or a `torch.device`.
+Pass only one. Read `complex_.device_type` for the resolved backend and
+`complex_.device` for the full PyTorch device. To convert a CUDA result to
+NumPy, use `complex_.get_L(dim, a, b).cpu().numpy()`.
+
+The device controls tensor storage, dense computation and the partial
+eigensolver. Gudhi, sparse operator assembly, boundary indexing and the
+SciPy solver run on CPU. CUDA complexes retain CPU boundary mirrors.
+
+### Precision and allocation
+
 - All complexes default to `torch.float64`. Set `dtype=torch.float32` to
   trade precision for smaller dense matrices. The default `zero_rtol` is
   `max(1e-7, 8 * eps(dtype))`, about 9.54e-7 for float32. An explicit
@@ -263,9 +284,11 @@ keeps its earlier semantics. Its persistent Schur complements can become dense;
 allocation guards count both final and intermediate matrices. Its legacy sparse
 ordinary solver uses SciPy on CPU. These explicit APIs do not select the new
 partial path through `set_eigs_algorithm()`.
-The explicit dense CUDA solver also transfers matrices of 2–512 rows to CPU
-for eigendecomposition; the partial API's complete small-matrix route stays on
-the requested device.
+With automatic placement on a CUDA system, `get_L()` builds matrices up to
+256 rows on CPU using boundary mirrors. For matrices with 2–512 rows the
+full dense solvers use CPU and return results to CUDA. Explicit CUDA selection
+skips both shortcuts. The partial solver always uses the selected device for
+its eigensolve, including its small complete solve.
 
 ### Understanding incomplete results
 
@@ -289,86 +312,35 @@ full and partial summaries, trajectories and participation.
 
 ## Benchmarks
 
-[December measurements](benchmarks-2026-12-17.md) include repeat-level timings
-and scientific checks. Use `--preset large` for the final 900-point Alpha
-2-Laplacian, `--preset persistent` for two intervals on a 1,500-point Alpha
-torus and `--preset quick` for the larger mixed workload.
+The [README](../README.md#performance) gives the standard comparison command.
+The [benchmark report](benchmarks-2026-12-17.md#method-and-reproduction)
+covers workloads, validation, memory measurements, plots and reproduction.
 
-For a repeatable comparison of the current default and full-spectrum solvers:
-
-```bash
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-  uv run --extra benchmark python -m benchmark.compare --preset standard \
-  --threads 4 --warmups 1 --repeats 3 \
-  --output-dir benchmark-results/standard-comparison
-```
-
-This runs CPU and CUDA in float64, rotates run order, and validates all requested
-positive modes against matching full CPU spectra (relative tolerance `1e-3`,
-absolute tolerance `1e-7`). Pass `--devices cpu` on a machine without CUDA.
-The comparison exits nonzero if requests fail, are skipped, contain unavailable
-modes, or disagree with the reference. A valid empty positive spectrum passes.
-
-`comparison.json` records hardware, package versions, thread settings, source
-hashes, repeated timings, and validation results. CSV and JSON files retain
-individual measured requests. Query time includes construction, eigensolving,
-homology, and result processing; pipeline time adds each dataset's construction
-once. Warmups, generic backend preparation, validation, and file writes are
-excluded. Failed-attempt time is retained, and the actual eigensolver device is
-recorded separately from the requested device.
-
-Install the benchmark dependencies and run the standard workload on CPU or
-CUDA:
+For a single solver or a custom workload, run the benchmark CLI. It defaults
+to single precision. The comparison command uses double precision.
 
 ```bash
-uv run --extra benchmark python -m benchmark --preset standard \
-  --package petls-pytorch --algorithm eigvalsh --device cpu
+# List datasets and presets.
+uv run --locked --extra benchmark python -m benchmark --list
 
-uv run --extra benchmark python -m benchmark --preset standard \
-  --package petls-pytorch --algorithm eigvalsh --device cuda --dtype float32
-```
+# Measure leading positive modes on the mixed workload.
+uv run --locked --extra benchmark python -m benchmark --preset quick \
+  --algorithm partial --device cuda --dtype float64 --output_dir benchmark-results/mixed
 
-Larger GPU stress run:
-
-```bash
-uv run --extra benchmark python -m benchmark --preset stress \
-  --package petls-pytorch --algorithm eigvalsh --device cuda
-```
-
-Reference PETLS, when it is available on the platform:
-
-```bash
-uv run --extra benchmark --with petls python -m benchmark --preset standard \
-  --package petls --algorithm selfadjoint
-```
-
-Custom workload:
-
-```bash
-uv run --extra benchmark python -m benchmark \
+# Measure the full spectrum on a custom point cloud.
+uv run --locked --extra benchmark python -m benchmark \
   --dataset torus --n_points 2000 --complex alpha --max_dim 3 \
-  --package petls-pytorch --algorithm eigvalsh --device cuda --dtype float32
+  --algorithm eigvalsh --device cuda --dtype float32
+
+# Compare with the optional PETLS reference.
+uv run --locked --extra benchmark --extra parity python -m benchmark \
+  --preset standard --package petls --algorithm selfadjoint
 ```
 
-Use `--output_dir benchmark-results/<run-name>` to keep named results. The CLI
-defaults to `float32` for benchmark continuity; pass `--dtype float64` for
-higher-precision weighted-Alpha measurements. Check `nvidia-smi` and
-`torch.cuda.is_available()` before interpreting a GPU run.
-
-To benchmark the new ordinary and persistent partial solver with the existing
-harness, select `--algorithm partial`, for example:
-
-```bash
-uv run --extra benchmark python -m benchmark --preset quick \
-  --package petls-pytorch --algorithm partial --device cuda --dtype float64
-```
-
-Saved results include construction time, solve time, complete request wall time,
-per-mode residual/quality records, iterations, and the actual device. The row
-cap applies to the dense eliminated block for this algorithm. Keep `eigvalsh`
-as the full-spectrum reference; comparisons must match filtration pairs and
-positive eigenvalues, not the length of a partial spectrum. Timing checks should
-run on controlled hardware separately from ordinary correctness CI.
+Use `--device cpu` for CPU runs. For partial solves the row limit applies
+to the dense block eliminated during persistent queries. Compare the leading
+positive eigenvalues at matching scale pairs. A partial spectrum contains
+fewer values than a full spectrum.
 
 ## Development checks
 

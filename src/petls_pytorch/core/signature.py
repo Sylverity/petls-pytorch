@@ -11,6 +11,8 @@ from numbers import Integral
 import numpy as np
 import torch
 
+from petls_pytorch._config import resolve_device
+
 
 @dataclass
 class MultiscaleSignature:
@@ -28,6 +30,7 @@ class MultiscaleSignature:
     positive_eigenvalues: np.ndarray
     diagnostics: list[dict[int, dict[str, Any]]]
     participation: list[dict[int, dict[str, Any]]] | None = None
+    device: torch.device | None = None
 
     def to_numpy(self) -> dict[str, np.ndarray]:
         """Return the fixed-shape arrays. Variable-length localization stays separate."""
@@ -40,9 +43,17 @@ class MultiscaleSignature:
             positive_eigenvalues=self.positive_eigenvalues,
         )
 
-    def to_torch(self, device="cpu") -> dict[str, torch.Tensor]:
-        """Convert numeric outputs to tensors (CPU tensors may share storage)."""
-        return {k: torch.as_tensor(v, device=device) for k, v in self.to_numpy().items()}
+    def to_torch(
+        self,
+        device: str | torch.device | None = None,
+        *,
+        device_type: str | torch.device | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Export tensors on the source complex's device unless another is requested."""
+        target = self.device
+        if target is None or device is not None or device_type is not None:
+            target = resolve_device(device, device_type=device_type)
+        return {k: torch.as_tensor(v, device=target) for k, v in self.to_numpy().items()}
 
     def surface(self, field="spectral_gaps") -> np.ndarray:
         """Return (birth, death, dimension[, mode]) with NaN for unsampled cells."""
@@ -134,7 +145,9 @@ def signature(
     localization: list[dict[int, dict[str, Any]]] | None = (
         [{} for _ in pairs] if include_participation else None
     )
-    result = MultiscaleSignature(grid, dims, pairs, betti, gaps, modes, diagnostics, localization)
+    result = MultiscaleSignature(
+        grid, dims, pairs, betti, gaps, modes, diagnostics, localization, device=complex_.device
+    )
     if spectral_mode == "none":
         for j, d in enumerate(dims):
             interval = complex_.persistence_intervals(d)
@@ -219,21 +232,28 @@ def trajectory_signatures(
     *,
     construction=None,
     construction_kwargs=None,
+    device_type: str | torch.device | None = None,
     dimensions=None,
     **options,
 ) -> Iterator[MultiscaleSignature]:
     """Stream point-cloud frames through a fixed grid, retaining one complex at a time.
 
     Defaults to Alpha. Supply Rips or another factory accepting points=.
+    Pass device_type once to select the same backend for every frame.
     Specify dimensions explicitly for frames with different top dimensions.
     """
     if construction is None:
         from petls_pytorch.variants.alpha import Alpha
 
         construction = Alpha
+    kwargs = dict(construction_kwargs or {})
+    if device_type is not None:
+        if "device" in kwargs or "device_type" in kwargs:
+            raise TypeError("Specify device_type once, directly or in construction_kwargs")
+        kwargs["device_type"] = device_type
     grid = tuple(scales)
     dims = None if dimensions is None else tuple(dimensions)
     for frame in frames:
-        yield construction(points=frame, **(construction_kwargs or {})).multiscale_signature(
+        yield construction(points=frame, **kwargs).multiscale_signature(
             grid, dimensions=dims, **options
         )

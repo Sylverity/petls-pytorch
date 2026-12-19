@@ -49,9 +49,9 @@ the three runs in MiB.
 
 **Full** runs `get_L` and the full eigenvalues-only solver. **8** requests up
 to eight positive modes with `positive_spectrum`. Small partial problems can
-use a complete eigenpair solve internally. Full CUDA uses a CPU eigensolver
-for matrices with 2–512 rows. It reported 120 CPU requests out of 234 for
-standard and 60 out of 144 for mixed. The partial eigensolver stays on the
+use a complete eigenpair solve internally. In these measurements, the full CUDA
+solver sent 2–512 row matrices to the CPU. That accounted for 120 of 234
+standard requests and 60 of 144 mixed requests. The partial eigensolver stays on the
 selected device. Both paths use CPU geometry and indexing. These timings
 exclude harmonic localization and the additional eigenvector checks in
 `topology_summary(spectral_mode="full")`.
@@ -198,6 +198,11 @@ Process RSS is sampled from Linux every 20 ms. It includes the interpreter,
 libraries and allocations retained by earlier runs, and may miss short peaks.
 CUDA peaks use PyTorch's allocated byte counter. Allocator reservations and
 other driver memory are excluded. Do not add the columns together.
+
+The measurements predate the change to explicit GPU selection. The current
+comparison command requests CUDA explicitly and keeps small dense solves on
+the GPU. To use the earlier small-matrix shortcuts in the library, choose
+[automatic placement](technical-notes.md#devices-precision-and-allocation).
 
 Run from the checkout with a CUDA-enabled PyTorch installation. For CPU-only
 runs append `--devices cpu` to the comparison and science commands and skip the CPU/CUDA plot.

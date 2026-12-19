@@ -45,7 +45,7 @@ def check_release(tag: str | None = None, dist_dir: Path | None = None) -> None:
             raise ValueError("Citation release date must match the changelog")
         if "unreleased" in readme.lower():
             raise ValueError("Release README still describes an unreleased version")
-    for markdown, html in re.findall(r'\]\(([^)]+)\)|src="([^"]+)"', readme):
+    for markdown, html in re.findall(r'\]\(([^)]+)\)|(?:src|href)="([^"]+)"', readme):
         target = markdown or html
         if not (target.startswith("https://") or target.startswith("#")):
             raise ValueError(f"README reference will not resolve on PyPI: {target}")

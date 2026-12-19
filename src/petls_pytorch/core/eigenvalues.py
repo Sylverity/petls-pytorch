@@ -12,6 +12,22 @@ _CUDA_CPU_FALLBACK_ROWS = 512
 EIGENVALUE_ORDERS = {"SM", "SA", "LM", "LA", "BE"}
 
 
+def summarize_eigenvalues(
+    values: list[float] | np.ndarray | torch.Tensor, atol: float, rtol: float
+) -> tuple[int, float]:
+    """Use the same scale-aware zero test for queries and profile exports."""
+    if isinstance(values, torch.Tensor):
+        values = values.detach().cpu().numpy()
+    absolute = np.abs(np.asarray(values))
+    if not absolute.size:
+        return 0, 0.0
+    tolerance = atol + rtol * float(absolute.max())
+    nonzeros = absolute[absolute > tolerance]
+    return int(np.count_nonzero(absolute <= tolerance)), float(
+        nonzeros.min()
+    ) if nonzeros.size else 0.0
+
+
 def eigenvalue_indices(values: np.ndarray, count: int, which: str) -> np.ndarray:
     """Return indices selected and ordered using SciPy ``eigsh`` semantics."""
     if which not in EIGENVALUE_ORDERS:
@@ -52,12 +68,12 @@ def select_eigenpairs(
     return values[selected], selected_vectors
 
 
-def _full_eigenvalues(matrix: torch.Tensor) -> torch.Tensor:
+def _full_eigenvalues(matrix: torch.Tensor, auto_device: bool) -> torch.Tensor:
     if matrix.numel() == 0:
         return torch.empty(0, device=matrix.device, dtype=matrix.dtype)
     if matrix.shape[0] == 1:
         return matrix.diagonal().real
-    if matrix.device.type == "cuda" and matrix.shape[0] <= _CUDA_CPU_FALLBACK_ROWS:
+    if auto_device and matrix.device.type == "cuda" and matrix.shape[0] <= _CUDA_CPU_FALLBACK_ROWS:
         return cast(
             torch.Tensor,
             torch.linalg.eigvalsh(matrix.cpu()).to(device=matrix.device),
@@ -65,14 +81,14 @@ def _full_eigenvalues(matrix: torch.Tensor) -> torch.Tensor:
     return cast(torch.Tensor, torch.linalg.eigvalsh(matrix))
 
 
-def _full_eigenpairs(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _full_eigenpairs(matrix: torch.Tensor, auto_device: bool) -> tuple[torch.Tensor, torch.Tensor]:
     if matrix.numel() == 0:
         empty = torch.empty(0, device=matrix.device, dtype=matrix.dtype)
         return empty, torch.empty(0, 0, device=matrix.device, dtype=matrix.dtype)
     if matrix.shape[0] == 1:
         values = matrix.diagonal().real
         return values, torch.ones_like(values).unsqueeze(0)
-    if matrix.device.type == "cuda" and matrix.shape[0] <= _CUDA_CPU_FALLBACK_ROWS:
+    if auto_device and matrix.device.type == "cuda" and matrix.shape[0] <= _CUDA_CPU_FALLBACK_ROWS:
         values, vectors = torch.linalg.eigh(matrix.cpu())
         return values.to(device=matrix.device), vectors.to(device=matrix.device)
     return cast(tuple[torch.Tensor, torch.Tensor], torch.linalg.eigh(matrix))
@@ -81,6 +97,8 @@ def _full_eigenpairs(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def solve_eigenvalues(
     L: torch.Tensor,
     algorithm: str | Callable[[torch.Tensor], torch.Tensor] = "eigvalsh",
+    *,
+    auto_device: bool = False,
 ) -> torch.Tensor:
     """
     Compute sorted eigenvalues of a symmetric matrix.
@@ -102,12 +120,14 @@ def solve_eigenvalues(
 
     if algorithm != "eigvalsh":
         raise ValueError("algorithm must be 'eigvalsh' or a callable")
-    return _full_eigenvalues(L)
+    return _full_eigenvalues(L, auto_device)
 
 
 def solve_eigenpairs(
     L: torch.Tensor,
     algorithm: str | Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] = "eigh",
+    *,
+    auto_device: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute sorted eigenvalues and eigenvectors of a symmetric matrix.
@@ -122,7 +142,7 @@ def solve_eigenpairs(
 
     if algorithm != "eigh":
         raise ValueError("algorithm must be 'eigh' or a callable")
-    return _full_eigenpairs(L)
+    return _full_eigenpairs(L, auto_device)
 
 
 def solve_sparse_eigenvalues(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 from dataclasses import replace
+import json
 import sys
 from types import SimpleNamespace
 
@@ -299,6 +301,57 @@ def test_full_and_partial_benchmarks_keep_matched_requests_and_fields(tmp_path):
     assert validate_results(partial, full)["failed"] == 0
 
 
+def test_preset_cli_forwards_seed_without_changing_presets(tmp_path, monkeypatch):
+    from benchmark.__main__ import PRESETS, main
+
+    observed = []
+    monkeypatch.setattr(
+        BenchmarkRunner, "run_suite", lambda self, name, configs: observed.extend(configs)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark", "--preset", "standard", "--seed", "17", "--output_dir", str(tmp_path)],
+    )
+    assert main() == 0
+    originals = PRESETS["standard"]["configs"]
+    assert observed == [dict(cfg, seed=17) for cfg in originals]
+    assert all("seed" not in cfg for cfg in originals)
+
+
+def test_suite_checkpoints_estimated_and_measured_skips(tmp_path, monkeypatch):
+    csv_path = tmp_path / "trial.csv"
+    summary_path = tmp_path / "trial_summary.json"
+
+    class Oversized(_FakeComplex):
+        def _laplacian_rows(self, dim, a):
+            return 3 if a == 0 else 1
+
+        def get_L(self, dim, a, b):
+            # The first request must already be on disk before the second build.
+            assert a == 1
+            assert json.loads(summary_path.read_text())["num_skipped"] == 1
+            assert len(csv_path.read_text().splitlines()) == 2
+            return torch.zeros((4, 4))
+
+    monkeypatch.setattr(
+        "benchmark.datasets.generate_dataset", lambda **kwargs: _fake_dataset(Oversized())
+    )
+    runner = BenchmarkRunner(output_dir=str(tmp_path), max_matrix_rows=2, verbose=False)
+    monkeypatch.setattr(runner, "_prepare_backend", lambda package: None)
+    suite = runner.run_suite("trial", [dict(dataset_name="fake", n_points=2, dims=[0])])
+    assert [r.matrix_rows for r in suite.results] == [3, 4]
+    assert all(r.skipped and r.skip_reason == "matrix_rows>2" for r in suite.results)
+    assert suite.results[0].total_time_ms == 0
+    assert suite.results[1].total_time_ms == suite.results[1].build_time_ms > 0
+    assert json.loads(summary_path.read_text()) == suite.summary()
+    with csv_path.open() as stream:
+        assert [r["request_index"] for r in csv.DictReader(stream)] == ["1", "2"]
+    exported = tmp_path / "export.csv"
+    suite.to_csv(str(exported))
+    assert exported.read_bytes() == csv_path.read_bytes()
+
+
 def test_presets_keep_tetrahedra_for_cavity_queries():
     from benchmark.__main__ import PRESETS
 
@@ -320,7 +373,6 @@ def test_scientific_benchmark_small(tmp_path):
 
 
 def test_plot_includes_setup_and_rejects_partial_runs(tmp_path):
-    import json
     from benchmark.plot_comparison import measurements
 
     row = dict(

@@ -98,7 +98,7 @@ def test_corrupted_dense_basis_fails_audit(monkeypatch):
     monkeypatch.setattr(
         graph,
         "_solve_eigenpairs",
-        lambda m: (torch.linalg.eigvalsh(m), torch.eye(3, dtype=m.dtype)),
+        lambda m: (torch.linalg.eigvalsh(m), torch.eye(3, dtype=m.dtype, device=m.device)),
     )
     summary = graph.topology_summary([0], 1, 1, spectral_mode="full")
     assert summary["spectrum_certified"][0] is False
@@ -138,11 +138,11 @@ def test_empty_signature():
 
 def test_repeated_exact_vector_cannot_certify_two_modes(monkeypatch):
     c = Rips(points=[[0], [1], [2]], max_dim=0, threshold=2, max_matrix_rows=2)
-    vector = torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64) / np.sqrt(2)
+    vector = torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64, device=c.device) / np.sqrt(2)
 
     def duplicate(*args):
         return (
-            torch.tensor([3.0, 3.0], dtype=torch.float64),
+            vector.new_tensor([3.0, 3.0]),
             torch.stack([vector, vector], 1),
             1,
             0.0,

@@ -68,6 +68,9 @@ class Alpha(Complex):
         Largest alpha-square filtration value to construct.
     point_labels : sequence of hashable, optional
         Labels retained separately from topology for downstream interpretation.
+    device_type : str or torch.device, optional
+        Choose "cpu", "cuda", "cuda:N" or "auto" (CUDA when available).
+        The existing device argument accepts the same choices. Supply only one.
 
     Raises
     ------
@@ -86,7 +89,7 @@ class Alpha(Complex):
         precision: str = "safe",
         max_alpha_square: float = float("inf"),
         point_labels: Sequence[Hashable] | None = None,
-        device: torch.device | str | None = "cpu",
+        device: torch.device | str | None = None,
         dtype: torch.dtype | str | None = torch.float64,
         zero_atol: float = 1e-8,
         zero_rtol: float | None = None,
@@ -94,6 +97,8 @@ class Alpha(Complex):
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
         eigs_algorithm: str = "eigvalsh",
+        *,
+        device_type: torch.device | str | None = None,
     ):
         try:
             import gudhi
@@ -158,6 +163,7 @@ class Alpha(Complex):
             boundary_sign_convention="cpp",
             simplex_tree=simplex_tree,
             device=device,
+            device_type=device_type,
             dtype=dtype,
             zero_atol=zero_atol,
             zero_rtol=zero_rtol,

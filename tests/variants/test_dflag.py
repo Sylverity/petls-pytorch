@@ -1,113 +1,36 @@
-"""Tests for the PyTorch-native dFlag variant.
+"""Directed flag parity with the C++ PETLS implementation."""
 
-Tests compare against the original C++ ``petls.dFlag`` implementation.
-Note: the original ``petls.dFlag.spectra()`` crashes due to a missing
-``profile`` attribute, so we compare ``get_L`` / ``get_up`` / ``get_down``
-matrices and their eigenvalues instead.
-"""
-
-from __future__ import annotations
+from itertools import pairwise
 
 import numpy as np
 import pytest
 
+from petls_pytorch import dFlag
+from tests.variants.helpers import CYCLE_PATH, MWE_PATH, assert_laplacian_spectra
+
 pytestmark = pytest.mark.parity
 
-from petls_pytorch.variants.dflag import dFlag  # noqa: E402
-from tests.reference import petls  # noqa: E402
 
-ATOL = 1e-4
-RTOL = 1e-3
-
-MWE_PATH = "tests/variants/data/flag/d4-mwe.flag"
-CYCLE_PATH = "tests/variants/data/flag/cycle_no_bdy.flag"
+@pytest.mark.parametrize("path", [MWE_PATH, CYCLE_PATH], ids=["mwe", "cycle"])
+def test_top_dim_matches_reference(reference_petls, path):
+    assert dFlag(path, 3).top_dim == reference_petls.dFlag(path, 3).pl.top_dim
 
 
-class TestdFlagConstruction:
-    def test_top_dim_matches_reference_mwe(self):
-        ref = petls.dFlag(MWE_PATH, 3)
-        test = dFlag(MWE_PATH, 3)
-        assert test.top_dim == ref.pl.top_dim
-
-    def test_top_dim_matches_reference_cycle(self):
-        ref = petls.dFlag(CYCLE_PATH, 3)
-        test = dFlag(CYCLE_PATH, 3)
-        assert test.top_dim == ref.pl.top_dim
+@pytest.mark.parametrize(
+    "path, method",
+    [(MWE_PATH, "get_L"), (CYCLE_PATH, "get_L"), (MWE_PATH, "get_down")],
+    ids=["mwe-L", "cycle-L", "mwe-down"],
+)
+def test_laplacian_spectra(reference_petls, path, method):
+    assert_laplacian_spectra(dFlag(path, 3), reference_petls.dFlag(path, 3), method)
 
 
-class TestdFlagLaplacian:
-    def _compare_laplacians(self, ref, test, path):
-        filts = ref.pl.get_all_filtrations()
-        mismatches = []
-        for dim in range(ref.pl.top_dim + 1):
-            for i in range(len(filts) - 1):
-                a, b = filts[i], filts[i + 1]
-                ref_L = ref.get_L(dim, a, b)
-                test_L = test.get_L(dim, a, b)
-
-                # Compare shapes first
-                if ref_L.shape != test_L.shape:
-                    mismatches.append(
-                        f"Shape mismatch at ({dim}, {a}, {b}): "
-                        f"ref={ref_L.shape} vs test={test_L.shape}"
-                    )
-                    continue
-
-                if ref_L.shape == (0, 0):
-                    continue
-
-                # Compare eigenvalues (invariant to row/column ordering)
-                ref_eigs = np.linalg.eigvalsh(ref_L)
-                test_eigs = np.linalg.eigvalsh(test_L.cpu().numpy())
-                if not np.allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL):
-                    mismatches.append(
-                        f"Eigenvalue mismatch at ({dim}, {a}, {b}): "
-                        f"ref={ref_eigs} vs test={test_eigs}"
-                    )
-
-        if mismatches:
-            pytest.fail("\n".join(mismatches))
-
-    def test_get_L_eigenvalues_match_mwe(self):
-        ref = petls.dFlag(MWE_PATH, 3)
-        test = dFlag(MWE_PATH, 3)
-        self._compare_laplacians(ref, test, MWE_PATH)
-
-    def test_get_L_eigenvalues_match_cycle(self):
-        ref = petls.dFlag(CYCLE_PATH, 3)
-        test = dFlag(CYCLE_PATH, 3)
-        self._compare_laplacians(ref, test, CYCLE_PATH)
-
-    def test_get_down_eigenvalues_match_mwe(self):
-        ref = petls.dFlag(MWE_PATH, 3)
-        test = dFlag(MWE_PATH, 3)
-        filts = ref.pl.get_all_filtrations()
-        for dim in range(1, ref.pl.top_dim + 1):
-            for a in filts:
-                ref_down = ref.get_down(dim, a)
-                test_down = test.get_down(dim, a)
-                if ref_down.shape == (0, 0):
-                    continue
-                ref_eigs = np.linalg.eigvalsh(ref_down)
-                test_eigs = np.linalg.eigvalsh(test_down.cpu().numpy())
-                np.testing.assert_allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL)
-
-
-class TestdFlagSpectra:
-    def test_spectra_mwe_matches_reference(self):
-        """The original petls.dFlag crashes on spectra(); we compute our own
-        and verify the eigenvalues match get_L eigenvalues from the reference.
-        """
-        ref = petls.dFlag(MWE_PATH, 3)
-        test = dFlag(MWE_PATH, 3)
-
-        filts = ref.pl.get_all_filtrations()
-        for dim in range(ref.pl.top_dim + 1):
-            for i in range(len(filts) - 1):
-                a, b = filts[i], filts[i + 1]
-                ref_L = ref.get_L(dim, a, b)
-                if ref_L.shape == (0, 0):
-                    continue
-                ref_eigs = np.linalg.eigvalsh(ref_L)
-                test_eigs = test.spectra(dim, a, b)
-                np.testing.assert_allclose(ref_eigs, np.array(test_eigs), atol=ATOL, rtol=RTOL)
+def test_spectra_mwe_matches_reference(reference_petls):
+    """PETLS dFlag.spectra crashes, so use its Laplacian as the reference."""
+    reference = reference_petls.dFlag(MWE_PATH, 3)
+    actual = dFlag(MWE_PATH, 3)
+    scales = reference.pl.get_all_filtrations()
+    for dim in range(reference.pl.top_dim + 1):
+        for a, b in pairwise(scales):
+            expected = np.linalg.eigvalsh(reference.get_L(dim, a, b))
+            np.testing.assert_allclose(actual.spectra(dim, a, b), expected, atol=1e-4, rtol=1e-3)

@@ -14,10 +14,11 @@ Key design decisions:
 from __future__ import annotations
 
 import torch
+import numpy as np
 from collections import OrderedDict
 from typing import cast
 
-from petls_pytorch._config import DEFAULT_DEVICE
+from petls_pytorch._config import resolve_device
 
 
 class FilteredBoundaryMatrix:
@@ -41,11 +42,17 @@ class FilteredBoundaryMatrix:
         domain_filtrations: torch.Tensor,
         range_filtrations: torch.Tensor,
         device: torch.device | str | None = None,
+        *,
+        device_type: torch.device | str | None = None,
     ):
         if matrix.layout not in (torch.sparse_coo, torch.sparse_csr):
             raise ValueError("matrix must be a sparse tensor (COO or CSR)")
 
-        target_device = torch.device(device) if device is not None else DEFAULT_DEVICE
+        target_device = (
+            matrix.device
+            if device is None and device_type is None
+            else resolve_device(device, device_type=device_type)
+        )
         cpu_mirror_source = None
         if target_device.type == "cuda":
             cpu_mirror_source = (
@@ -63,9 +70,7 @@ class FilteredBoundaryMatrix:
 
         self.num_rows = self.range_filtrations.shape[0]
         self.num_cols = self.domain_filtrations.shape[0]
-        self._coalesced_matrix = (
-            self.matrix.coalesce() if self.matrix.layout == torch.sparse_coo else self.matrix
-        )
+        self._coalesced_matrix = self.matrix.coalesce()
         self._submatrix_cache: OrderedDict[tuple[int, int, bool], torch.Tensor] = OrderedDict()
         self._cache_bytes = 0
         self._cache_limit = 8 * 1024**2
@@ -150,7 +155,7 @@ class FilteredBoundaryMatrix:
         """
         Extract top-left submatrix where both row and col indices are <= a.
 
-        Returns a sparse COO tensor on the same device.
+        Return COO by default or CSR when return_coo is false, on the same device.
         """
         col_idx = self.index_of_filtration(use_domain=True, a=a)
         row_idx = self.index_of_filtration(use_domain=False, a=a)
@@ -173,7 +178,6 @@ class FilteredBoundaryMatrix:
         n_rows = row_idx + 1
         n_cols = col_idx + 1
 
-        # Convert to COO for easy filtering
         coo = self._coalesced_matrix
         indices = coo.indices()  # shape (2, nnz)
         values = coo.values()
@@ -182,9 +186,6 @@ class FilteredBoundaryMatrix:
         sub_indices = indices[:, mask]
         sub_values = values[mask]
 
-        # No reindexing needed — we keep original indices within the submatrix
-        # because the submatrix starts at (0,0) by definition
-        # (the top-left block already has indices starting at 0)
         submatrix = torch.sparse_coo_tensor(
             indices=sub_indices,
             values=sub_values,
@@ -215,63 +216,29 @@ class FilteredBoundaryMatrix:
             n_rows = max_row + 1
             return torch.zeros(n_rows, n_rows, dtype=dtype, device=target_device)
 
-        incidence_data = self._get_incidence_data()
+        incidence_data = (self._cpu_mirror or self)._get_incidence_data()
         if incidence_data is None:
             return None
 
         row_pairs, value_pairs = incidence_data
         n_rows = max_row + 1
         n_cols = min(max_col + 1, row_pairs.shape[0])
-        if target_device.type == "cpu" and row_pairs.device.type == "cpu":
-            import numpy as np
-
-            rows_np = row_pairs[:n_cols].numpy()
-            values_np = (
-                value_pairs[:n_cols]
-                .numpy()
-                .astype(
-                    np.float64 if dtype == torch.float64 else np.float32,
-                    copy=False,
-                )
-            )
-            valid = (rows_np[:, 0] < n_rows) & (rows_np[:, 1] < n_rows)
-            rows_np = rows_np[valid]
-            values_np = values_np[valid]
-
-            L_np = np.zeros((n_rows, n_rows), dtype=values_np.dtype)
-            if rows_np.size:
-                np_r0 = rows_np[:, 0]
-                np_r1 = rows_np[:, 1]
-                np_v0 = values_np[:, 0]
-                np_v1 = values_np[:, 1]
-                np.add.at(L_np, (np_r0, np_r0), np.multiply(np_v0, np_v0))
-                np.add.at(L_np, (np_r1, np_r1), np.multiply(np_v1, np_v1))
-                np_offdiag = np.multiply(np_v0, np_v1)
-                np.add.at(L_np, (np_r0, np_r1), np_offdiag)
-                np.add.at(L_np, (np_r1, np_r0), np_offdiag)
-            return torch.from_numpy(L_np)
-
-        rows_t = row_pairs[:n_cols].to(device=target_device)
-        values_t = value_pairs[:n_cols].to(device=target_device, dtype=dtype)
-        valid_t = (rows_t[:, 0] < n_rows) & (rows_t[:, 1] < n_rows)
-        if not bool(torch.all(valid_t)):
-            rows_t = rows_t[valid_t]
-            values_t = values_t[valid_t]
-
-        L = torch.zeros(n_rows, n_rows, dtype=dtype, device=target_device)
-        if rows_t.numel() == 0:
-            return L
-
-        r0 = rows_t[:, 0]
-        r1 = rows_t[:, 1]
-        v0 = values_t[:, 0]
-        v1 = values_t[:, 1]
-        L.index_put_((r0, r0), v0 * v0, accumulate=True)
-        L.index_put_((r1, r1), v1 * v1, accumulate=True)
-        offdiag_t = v0 * v1
-        L.index_put_((r0, r1), offdiag_t, accumulate=True)
-        L.index_put_((r1, r0), offdiag_t, accumulate=True)
-        return L
+        rows = row_pairs[:n_cols].numpy()
+        values = (
+            value_pairs[:n_cols]
+            .numpy()
+            .astype(np.float64 if dtype == torch.float64 else np.float32, copy=False)
+        )
+        valid = (rows < n_rows).all(axis=1)
+        r0, r1 = rows[valid].T
+        v0, v1 = values[valid].T
+        matrix = np.zeros((n_rows, n_rows), dtype=values.dtype)
+        np.add.at(matrix, (r0, r0), v0 * v0)
+        np.add.at(matrix, (r1, r1), v1 * v1)
+        offdiag = v0 * v1
+        np.add.at(matrix, (r0, r1), offdiag)
+        np.add.at(matrix, (r1, r0), offdiag)
+        return torch.from_numpy(matrix)
 
     def _get_incidence_data(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         if self._incidence_data is False:

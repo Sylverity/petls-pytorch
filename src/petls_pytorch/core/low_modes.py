@@ -15,6 +15,8 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
+from petls_pytorch.core.laplacian import _schur_cholesky
+
 
 # Device iterations have substantial launch/synchronization overhead on small
 # matrices. Crossovers measured by benchmark.compare on the standard workload;
@@ -85,15 +87,8 @@ def build_operator(complex_, dim, a, b):
                 dense = torch.as_tensor(
                     complement.toarray(), device=complex_.device, dtype=torch.float64
                 )
-                factor, info = torch.linalg.cholesky_ex(dense)
-                # The inverse is only of the small Schur block, never the full L.
-                # A singular Gram block can acquire a tiny positive Cholesky
-                # pivot through roundoff, especially on CUDA. Inverting that
-                # pivot destroys the Schur correction despite info == 0.
-                pivot_floor = (
-                    torch.finfo(dense.dtype).eps * schur_rows * dense.diagonal().abs().max()
-                )
-                if int(info.item()) == 0 and bool((factor.diagonal().square() > pivot_floor).all()):
+                factor = _schur_cholesky(dense)
+                if factor is not None:
                     inverse = torch.cholesky_inverse(factor)
                 else:
                     inverse = torch.linalg.pinv(dense, hermitian=True)
@@ -276,8 +271,6 @@ def positive_modes(complex_, dim, a, b, count=8, max_iterations=1000, relative_t
         nullity, iterations, solver = rows, 0, "exact_zero"
         zero_tolerance = complex_._zero_tolerance(np.asarray(raw_values))
     elif dense:
-        if budget is not None and rows * rows * 8 * 8 > budget:
-            raise LaplacianSizeError("Small complete solve exceeds allocation budget")
         # Applying a sparse operator to an identity wastes O(nnz * rows).
         matrix = op.base.to_dense()
         if op.cross is not None:

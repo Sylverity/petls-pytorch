@@ -4,25 +4,41 @@ from typing import cast
 
 import torch
 
-DEFAULT_DEVICE = torch.device("cpu")
 DEFAULT_DTYPE = torch.float64
 
 
-def resolve_device(device: str | torch.device | None) -> torch.device:
-    """Resolve an object-local device without changing global configuration.
+def resolve_device(
+    device: str | torch.device | None = None, *, device_type: str | torch.device | None = None
+) -> torch.device:
+    """Resolve one device selection without changing PyTorch's process settings."""
+    if device is not None and device_type is not None:
+        raise TypeError("Specify either device_type or device, not both")
+    selected = device_type if device_type is not None else device
+    if selected is None or (isinstance(selected, str) and selected == "auto"):
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device("cpu")
 
-    ``None`` uses CPU, while ``"auto"`` opts in to CUDA when it is available.
-    The default is deliberately CPU so construction never claims a GPU
-    unexpectedly.
-    """
-    if device is None:
-        return DEFAULT_DEVICE
-    if isinstance(device, str) and device == "auto":
-        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    resolved = torch.device(device)
-    if resolved.type == "cuda" and resolved.index is None:
-        return torch.device("cuda:0")
-    return resolved
+    message = "Expected 'auto', 'cpu', 'cuda', 'cuda:N' or a CPU/CUDA torch.device"
+    if not isinstance(selected, (str, torch.device)):
+        raise TypeError(message)
+    try:
+        resolved = torch.device(selected)
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    # PyTorch can silently wrap large string indices (e.g. cuda:256 to cuda:0).
+    if isinstance(selected, str) and str(resolved) != selected:
+        raise ValueError(f"Invalid device index in {selected!r}")
+    if resolved.type == "cpu":
+        return torch.device("cpu")
+    if resolved.type != "cuda":
+        raise ValueError(message)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable. Use device_type='auto' or 'cpu'.")
+    index = torch.cuda.current_device() if resolved.index is None else resolved.index
+    if index < 0 or index >= torch.cuda.device_count():
+        raise ValueError(f"CUDA device {index} is unavailable. Check torch.cuda.device_count().")
+    return torch.device("cuda", index)
 
 
 def resolve_dtype(dtype: str | torch.dtype | None) -> torch.dtype:

@@ -21,7 +21,7 @@ def test_store_L(square, tmp_path):
     # Older SciPy releases only return sparse matrices.
     options = {"spmatrix": False} if "spmatrix" in signature(mmread).parameters else {}
     saved = mmread(tmp_path / "square.mtx", **options).toarray()
-    np.testing.assert_allclose(saved, square.get_L(1, 0.3, 0.3).numpy())
+    np.testing.assert_allclose(saved, square.get_L(1, 0.3, 0.3).cpu().numpy())
     np.testing.assert_allclose(np.linalg.eigvalsh(saved), [0, 2, 2, 4], atol=1e-10)
 
 
@@ -40,7 +40,7 @@ def test_store_spectra_summary(square, tmp_path):
     pairs = [(0.3, 0.3), (0.3, 0.6), (0.6, 0.6)]
     requests = [(d, a, b) for a, b in pairs for d in range(3)]
     spectra = square.spectra(request_list=requests)
-    square.store_spectra_summary(spectra, str(tmp_path / "square"))
+    square.store_spectra_summary(iter(spectra), str(tmp_path / "square"))
     with (tmp_path / "square_spectra_summary.txt").open() as stream:
         reader = csv.reader(stream, delimiter="\t")
         assert next(reader) == [

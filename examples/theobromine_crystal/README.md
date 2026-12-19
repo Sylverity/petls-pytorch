@@ -18,6 +18,8 @@ This is a finite-supercell analysis, not periodic homology. Radius-of-gyration
 weights describe molecular size in the power-distance construction; they are
 not energies, affinities, or force-field parameters.
 
+[View the animation](../../docs/assets/theobromine-crystal-topology.gif) · [View the poster](../../docs/assets/theobromine-crystal-topology.png)
+
 ## Render it
 
 From the repository root:

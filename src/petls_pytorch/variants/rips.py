@@ -117,8 +117,9 @@ class Rips(Complex):
     max_simplices : int or None
         Construction cap including the hidden support dimension. Pass None
         to disable it independently of the dense matrix limits.
-    device : torch.device, optional
-        Override global compute device.
+    device_type : str or torch.device, optional
+        Choose "cpu", "cuda", "cuda:N" or "auto" (CUDA when available).
+        The existing device argument accepts the same choices. Supply only one.
 
     Raises
     ------
@@ -162,6 +163,8 @@ class Rips(Complex):
         on_oversize: str = "raise",
         eigs_algorithm: str = "eigvalsh",
         max_simplices: int | None = 2_000_000,
+        *,
+        device_type: torch.device | str | None = None,
     ):
         try:
             import gudhi
@@ -249,6 +252,7 @@ class Rips(Complex):
             _minimum_dimension=max_dim,
             simplex_tree=simplex_tree,
             device=device,
+            device_type=device_type,
             dtype=dtype,
             zero_atol=zero_atol,
             zero_rtol=zero_rtol,

@@ -7,7 +7,7 @@ Usage:
     python -m benchmark --preset quick --package petls --algorithm selfadjoint
 
 Presets:
-    quick      : Small datasets for CI/smoke testing (< 1 min)
+    quick      : Mixed Alpha workload, fewer queries but larger matrices than standard
     standard   : Representative CPU/GPU comparison workload
     persistent : Two persistent 1-Laplacians on a 1,500-point torus
     large      : Final 2-Laplacian on a 900-point torus
@@ -29,62 +29,36 @@ PRESETS = {
         "name": "quick_smoke",
         "configs": [
             {
-                "dataset_name": "torus",
-                "n_points": 500,
+                "dataset_name": dataset,
+                "n_points": points,
                 "complex_type": "alpha",
                 "max_dim": 3,
                 "dims": [0, 1, 2],
                 "num_filtrations": 8,
-            },
-            {
-                "dataset_name": "sphere",
-                "n_points": 300,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "dims": [0, 1, 2],
-                "num_filtrations": 8,
-            },
+            }
+            for dataset, points in [("torus", 500), ("sphere", 300)]
         ],
     },
     "standard": {
         "name": "representative",
         "configs": [
             {
-                "dataset_name": "torus",
-                "n_points": 300,
+                "dataset_name": dataset,
+                "n_points": points,
                 "complex_type": "alpha",
                 "max_dim": 3,
                 "dims": [0, 1, 2],
                 "num_filtrations": 6,
                 "include_final_request": False,
-            },
-            {
-                "dataset_name": "sphere",
-                "n_points": 250,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "dims": [0, 1, 2],
-                "num_filtrations": 6,
-                "include_final_request": False,
-            },
-            {
-                "dataset_name": "swiss_roll",
-                "n_points": 300,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "dims": [0, 1, 2],
-                "num_filtrations": 6,
-                "include_final_request": False,
-            },
-            {
-                "dataset_name": "klein_bottle",
-                "n_points": 250,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "dims": [0, 1, 2],
-                "num_filtrations": 6,
-                "include_final_request": False,
-            },
+            }
+            for dataset, points in [
+                ("torus", 300),
+                ("sphere", 250),
+                ("swiss_roll", 300),
+                ("klein_bottle", 250),
+            ]
+        ]
+        + [
             {
                 "dataset_name": "torus",
                 "n_points": 90,
@@ -126,91 +100,48 @@ PRESETS = {
         "name": "stress",
         "configs": [
             {
-                "dataset_name": "torus",
-                "n_points": 2000,
+                "dataset_name": dataset,
+                "n_points": points,
                 "complex_type": "alpha",
                 "max_dim": 3,
                 "num_filtrations": 16,
                 "max_matrix_rows": 12000,
-            },
-            {
-                "dataset_name": "sphere",
-                "n_points": 1500,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 16,
-                "max_matrix_rows": 12000,
-            },
-            {
-                "dataset_name": "swiss_roll",
-                "n_points": 2000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 16,
-                "max_matrix_rows": 12000,
-            },
+            }
+            for dataset, points in [("torus", 2000), ("sphere", 1500), ("swiss_roll", 2000)]
         ],
     },
     "intensive": {
         "name": "intensive",
         "configs": [
             {
-                "dataset_name": "torus",
-                "n_points": 5000,
+                "dataset_name": dataset,
+                "n_points": points,
                 "complex_type": "alpha",
                 "max_dim": 3,
                 "num_filtrations": 24,
-            },
-            {
-                "dataset_name": "sphere",
-                "n_points": 5000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 24,
-            },
-            {
-                "dataset_name": "swiss_roll",
-                "n_points": 5000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 24,
-            },
-            {
-                "dataset_name": "klein_bottle",
-                "n_points": 3000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 24,
-            },
+            }
+            for dataset, points in [
+                ("torus", 5000),
+                ("sphere", 5000),
+                ("swiss_roll", 5000),
+                ("klein_bottle", 3000),
+            ]
         ],
     },
     "extreme": {
         "name": "extreme",
         "configs": [
             {
-                "dataset_name": "torus",
-                "n_points": 8000,
+                "dataset_name": dataset,
+                "n_points": points,
                 "complex_type": "alpha",
                 "max_dim": 3,
                 "num_filtrations": 32,
                 "filtration_mode": "early",
-            },
-            {
-                "dataset_name": "sphere",
-                "n_points": 8000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 32,
-                "filtration_mode": "early",
-            },
-            {
-                "dataset_name": "swiss_roll",
-                "n_points": 8000,
-                "complex_type": "alpha",
-                "max_dim": 3,
-                "num_filtrations": 32,
-                "filtration_mode": "early",
-            },
+            }
+            for dataset, points in [("torus", 8000), ("sphere", 8000), ("swiss_roll", 8000)]
+        ]
+        + [
             {
                 "dataset_name": "torus",
                 "n_points": 3000,
@@ -233,7 +164,7 @@ Available datasets: {", ".join(list_datasets())}
 Available presets:  {", ".join(PRESETS.keys())}
 
 Examples:
-  # Quick smoke test
+  # Mixed Alpha workload
   python -m benchmark --preset quick --package petls-pytorch
 
   # CPU/GPU comparison runs with the same workload
@@ -251,7 +182,10 @@ Examples:
         "--preset", type=str, choices=list(PRESETS.keys()), help="Run a predefined benchmark preset"
     )
     parser.add_argument(
-        "--dataset", type=str, choices=list_datasets(), help="Dataset name (overrides preset)"
+        "--dataset",
+        type=str,
+        choices=list_datasets(),
+        help="Dataset name for a single run without a preset",
     )
     parser.add_argument(
         "--n_points", type=int, default=2000, help="Number of points (default: 2000)"
@@ -302,7 +236,7 @@ Examples:
         "--device",
         type=str,
         default="cpu",
-        help="Device label for result tracking (cpu, cuda, etc.)",
+        help="PyTorch execution device (cpu, cuda or cuda:N)",
     )
     parser.add_argument(
         "--dtype",
@@ -350,19 +284,11 @@ Examples:
         print(f"# Dtype:          {args.dtype if args.package == 'petls-pytorch' else 'native'}")
         print(f"# Output:         {args.output_dir}")
         print(f"{'#' * 60}\n")
-        runner.run_suite(name=f"{args.package}_{preset['name']}", configs=preset["configs"])
-        print(f"\nResults written to: {Path(args.output_dir).resolve()}")
-        return 0
-
-    # Single custom run
-    if args.dataset is None:
-        print("Error: must specify --dataset or --preset")
-        parser.print_help()
-        return 1
-
-    runner.run_suite(
-        name=f"{args.package}_{args.dataset}_{args.n_points}_{args.complex}",
-        configs=[
+        name = f"{args.package}_{preset['name']}"
+        configs = [dict(config, seed=args.seed) for config in preset["configs"]]
+    elif args.dataset is not None:
+        name = f"{args.package}_{args.dataset}_{args.n_points}_{args.complex}"
+        configs = [
             {
                 "dataset_name": args.dataset,
                 "n_points": args.n_points,
@@ -373,8 +299,13 @@ Examples:
                 "seed": args.seed,
                 "max_matrix_rows": args.max_matrix_rows,
             }
-        ],
-    )
+        ]
+    else:
+        print("Error: must specify --dataset or --preset")
+        parser.print_help()
+        return 1
+
+    runner.run_suite(name=name, configs=configs)
     print(f"\nResults written to: {Path(args.output_dir).resolve()}")
     return 0
 

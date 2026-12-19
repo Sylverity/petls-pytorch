@@ -123,8 +123,8 @@ def test_unweighted_and_zero_weight_alpha_have_parity():
         )
         assert left == pytest.approx(right, abs=1e-12)
     np.testing.assert_allclose(
-        np.linalg.eigvalsh(unweighted.get_L(1, 0.5, 0.5).numpy()),
-        np.linalg.eigvalsh(zero_weighted.get_L(1, 0.5, 0.5).numpy()),
+        np.linalg.eigvalsh(unweighted.get_L(1, 0.5, 0.5).cpu().numpy()),
+        np.linalg.eigvalsh(zero_weighted.get_L(1, 0.5, 0.5).cpu().numpy()),
         atol=1e-12,
         rtol=1e-12,
     )
@@ -468,7 +468,9 @@ def test_sparse_summary_never_reports_gap_when_arpack_misses_null_modes(monkeypa
 
     import petls_pytorch.core.low_modes as low
 
-    matrix = torch.as_tensor(complex_.get_L_sparse(0, 0.0).toarray(), dtype=torch.float64)
+    matrix = torch.as_tensor(
+        complex_.get_L_sparse(0, 0.0).toarray(), dtype=torch.float64, device=complex_.device
+    )
     exact_values, exact_vectors = torch.linalg.eigh(matrix)
 
     def contaminated_range(operator, count, *args, **kwargs):
@@ -522,8 +524,12 @@ def test_oversized_harmonic_features_have_explicit_ordinary_and_persistent_behav
 def test_object_specific_dtype_device_and_small_weighted_parity():
     points = _ring()
     weights = _ring_weights()
-    alpha32 = Alpha(points=points, weights=weights, max_dim=2, dtype=torch.float32)
-    alpha64 = Alpha(points=points, weights=weights, max_dim=2, dtype=torch.float64)
+    alpha32 = Alpha(
+        points=points, weights=weights, max_dim=2, device_type="cpu", dtype=torch.float32
+    )
+    alpha64 = Alpha(
+        points=points, weights=weights, max_dim=2, device_type="cpu", dtype=torch.float64
+    )
 
     assert alpha32.device.type == alpha64.device.type == "cpu"
     assert alpha32.dtype == torch.float32

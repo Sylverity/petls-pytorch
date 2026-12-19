@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import torch
 from scipy.sparse import coo_matrix
 
 from petls_pytorch.core.complex import Complex
@@ -140,8 +141,9 @@ class PersistentSheafLaplacian(Complex):
         Pre-computed boundary matrices (alternative to ``sst``).
     filtrations : list of list of float, optional
         Pre-computed filtrations (alternative to ``sst``).
-    device : torch.device, optional
-        Override global compute device.
+    device_type : str or torch.device, optional
+        Choose "cpu", "cuda", "cuda:N" or "auto" (CUDA when available).
+        The existing device argument accepts the same choices. Supply only one.
     """
 
     def __init__(
@@ -156,6 +158,8 @@ class PersistentSheafLaplacian(Complex):
         max_matrix_rows: int | None = 12_000,
         max_matrix_bytes: int | None = 4_000_000_000,
         on_oversize: str = "raise",
+        *,
+        device_type: torch.device | str | None = None,
     ):
         if sst is not None:
             coboundaries, filtrations = sst.apply_restriction_function(sparse_output=True)
@@ -169,6 +173,7 @@ class PersistentSheafLaplacian(Complex):
             boundaries=boundaries,
             filtrations=filtrations,
             device=device,
+            device_type=device_type,
             dtype=dtype,
             zero_atol=zero_atol,
             zero_rtol=zero_rtol,

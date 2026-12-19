@@ -216,8 +216,9 @@ class dFlag(Complex):
         Path to a ``.flag`` file describing a weighted directed graph.
     max_dim : int
         Maximum simplex dimension to retain.
-    device : torch.device, optional
-        Override global compute device.
+    device_type : str or torch.device, optional
+        Choose "cpu", "cuda", "cuda:N" or "auto" (CUDA when available).
+        The existing device argument accepts the same choices. Supply only one.
 
     The supported ``.flag`` format has a ``dim 0`` section containing one
     whitespace-separated vertex weight per vertex, followed by an optional
@@ -240,6 +241,8 @@ class dFlag(Complex):
         on_oversize: str = "raise",
         eigs_algorithm: str = "eigvalsh",
         max_simplices: int | None = 2_000_000,
+        *,
+        device_type: torch.device | str | None = None,
     ):
         graph = _read_flag_file(filename)
         simplices, filtrations = _enumerate_directed_simplices(graph, max_dim, max_simplices)
@@ -260,6 +263,7 @@ class dFlag(Complex):
             boundaries=boundaries,
             filtrations=filtrations,
             device=device,
+            device_type=device_type,
             dtype=dtype,
             zero_atol=zero_atol,
             zero_rtol=zero_rtol,

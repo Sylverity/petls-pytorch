@@ -10,30 +10,33 @@
   <img src="https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/petls-topology-hero.png" alt="Alpha complex on a torus with two independent cycles highlighted" width="800" />
 </p>
 
-<p align="center"><em>One component, two independent tunnels, one enclosed surface: β = (1, 2, 1).</em></p>
+<p align="center"><em>The magenta and cyan loops trace two independent cycles in the torus Alpha complex at α² = 0.30, where β = (1, 2, 1).</em> <a href="https://github.com/Sylverity/petls-pytorch/blob/main/examples/torus_hero/render_hero.py">Figure source</a></p>
 
-**PETLS-PyTorch turns point clouds, graphs, and molecular trajectories into
-multiscale topological signatures, with PyTorch-native CPU and CUDA
-eigensolvers.** It answers three complementary questions:
+**PETLS-PyTorch** computes persistent Laplacian spectra, Betti numbers and
+harmonic localization on CPU and CUDA with PyTorch.
 
-- **What persists?** Betti numbers and persistence intervals track components,
-  tunnels, and voids across scale.
-- **How is it organized?** Persistent-Laplacian spectra distinguish structures
-  that have the same hole counts but different geometry or connectivity.
-- **Where is it?** Harmonic representatives and basis-invariant participation
-  scores map topological structure back to supporting points, simplices, or
-  molecules.
-
-The hero is an actual Alpha complex at `α² = 0.30`; the magenta and cyan paths
-represent its two independent one-dimensional classes. The
-[figure source](https://github.com/Sylverity/petls-pytorch/blob/main/examples/torus_hero/render_hero.py) is fully reproducible.
+- **Topology** — Track components, tunnels and cavities across scales with
+  Betti numbers and persistence intervals.
+- **Geometry** — Use eigenvalues to distinguish shapes with identical Betti counts.
+- **Localization** — Map harmonic representatives and basis-invariant
+  participation scores back to points, simplices or molecules.
 
 ## Performance
 
-On a **10,900-row** Alpha Laplacian, the default solver returned eight positive
-modes in **1.05 s on CUDA** and **1.32 s on CPU**, including complex construction.
-The full spectrum took 7.12 s and 13.15 s, respectively. On smaller problems
-the full solver was often faster. Choose it when you need every eigenvalue.
+On a **10,900-row Alpha 2-Laplacian**, `positive_spectrum()` took **1.05 s on
+CUDA** and **1.32 s on CPU** for eight positive modes, including complex
+construction. Computing every eigenvalue took **7.12 s on CUDA** and **13.15 s
+on CPU**. The eight approximate CUDA values matched the full CPU reference
+to within `7e-8` relative error.
+
+Use `positive_spectrum()` for a few low modes on large complexes. On the
+10,900-row problem, peak CUDA tensor allocation fell from **5,453 MiB** for
+the full spectrum to **44.5 MiB** for eight modes.
+
+For every eigenvalue, call `spectra()` with the default solver. The full solver
+was faster on both devices in the smaller standard workload. To check eigenvectors
+near zero in a summary, pass `spectral_mode="full"` to `topology_summary()`.
+The full-spectrum timings below exclude those extra checks.
 
 | Workload | CPU, up to 8 modes | CUDA, up to 8 modes | CPU, full | CUDA, full |
 |---|---:|---:|---:|---:|
@@ -42,26 +45,25 @@ the full solver was often faster. Choose it when you need every eigenvalue.
 | Persistent · 2 queries · up to 7,455 rows | 2.26 s | 2.58 s | 7.05 s | 3.48 s |
 | Large · 1 ordinary query · 10,900 rows | 1.32 s | 1.05 s | 13.15 s | 7.12 s |
 
-Measured December 17, 2026 with the development checkout, PyTorch 2.15.0,
-float64, four CPU threads on an i7-13700K, and one RTX 4070 Ti under WSL2.
-Each time is a median of three pipelines after one warmup. Pipelines include
-dataset and complex construction, homology, operator construction, solving
-and result processing. Full CUDA runs can use the CPU eigensolver for 2–512
-rows. All 1,548 measured requests passed, including the CPU reference rows.
-The mixed workload's full CUDA pipeline was **35% shorter** than the
-pre-change implementation on the same inputs. Full CPU time rose by 3%.
+Each time is the median of three runs after one warmup, from point generation
+through result processing. We used PyTorch 2.15.0 in `float64` under WSL2 with
+four i7-13700K threads and an RTX 4070 Ti. The full CUDA timings include
+small-matrix CPU solves, now available with `device_type="auto"`. All 1,548
+requests completed, including 387 full CPU references.
 
-On a separate **one-million-row sparse graph** made of 100,000 disjoint
-ten-vertex paths, eight positive modes took **2.94 s on CUDA** and **34.93 s
-on CPU** per warm query. This excludes complex construction. All eight
-matched the analytic spectrum. Repeated identical components are especially
-favorable for the iterative solver.
+**One million rows.** On 100,000 disjoint ten-vertex paths, a warm query for
+eight positive modes took **2.94 s on CUDA** and **34.93 s on CPU**, excluding
+construction. All eight matched the analytic spectrum. The solver took 23
+iterations on this block-diagonal graph with repeated eigenvalues. A connected
+graph with closely spaced eigenvalues may take many more.
 
-The Alpha presets retain tetrahedra so that dimension-two classes can die.
-The [benchmark report](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-12-17.md)
-includes a [CPU/CUDA timing chart](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/benchmarks-2026-12-17.png),
-repeat ranges, memory, analytic tests, graph scaling, molecular frames,
-and before/after comparisons. Reproduce a comparison from a checkout with
+The [December 17, 2026 benchmark report](https://github.com/Sylverity/petls-pytorch/blob/main/docs/benchmarks-2026-12-17.md)
+includes the [timing chart](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/benchmarks-2026-12-17.png),
+repeat ranges, memory use, accuracy checks and comparisons with the previous
+implementation.
+
+Run the standard workload from the repository root. The benchmark requests
+CPU and CUDA explicitly, so the CUDA runs now keep small dense solves on GPU.
 
 ```bash
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
@@ -71,14 +73,14 @@ OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
 
 ## Install
 
-Install the published release from PyPI:
+Use **CPython 3.11–3.14**. The multiscale API requires **petls-pytorch 1.3.0 or later**.
+For GPU support, install a [CUDA build of PyTorch](https://pytorch.org/get-started/locally/).
 
 ```bash
-pip install --upgrade petls-pytorch
+python -m pip install --upgrade "petls-pytorch>=1.3.0"
 ```
 
-The multiscale API and precision changes require **petls-pytorch 1.3.0** or
-later. To use a checkout containing these changes, install from source.
+To install from a source checkout, run the following commands.
 
 ```bash
 git clone https://github.com/Sylverity/petls-pytorch.git
@@ -86,52 +88,48 @@ cd petls-pytorch
 python -m pip install -e .
 ```
 
-Version 1.3.0 requires CPython 3.11–3.14.
-Release 1.2.0 supported Python 3.10; the minimum was raised to use Pillow 13
-security fixes throughout the optional analysis, benchmark, and development dependencies.
-For GPU execution, install the CUDA-enabled
-PyTorch build appropriate for your system using the
-[official PyTorch installer](https://pytorch.org/get-started/locally/).
-
-Optional extras add benchmark datasets (`petls-pytorch[benchmark]`) or the CIF
-and plotting dependencies used by the crystal demo
-(`petls-pytorch[analysis]`).
+Optional extras include `[benchmark]` for benchmark datasets and `[analysis]`
+for the crystal demo's CIF reader and plotting tools.
 
 ## Quick start
 
-```python
-import torch
-import petls_pytorch
+Choose `device_type="cuda"` for the current GPU, `"cuda:1"` for a specific
+GPU, or `"cpu"` for CPU execution. Omit `device_type` or use `"auto"` to
+select CUDA when available and CPU otherwise. An explicit CUDA request
+raises an error if the GPU is unavailable. Existing code can keep using
+`device=` with the same choices.
 
-alpha = petls_pytorch.Alpha(
+```python
+from petls_pytorch import Alpha
+
+alpha = Alpha(
     points=[[0, 0], [1, 0], [1, 1], [0, 1]],
     weights=[0.20, 0.18, 0.20, 0.18],
-    max_dim=2,
-    max_alpha_square=1.0,
-    device="cuda" if torch.cuda.is_available() else "cpu",
-    dtype=torch.float64,
+    device_type="auto",
 )
+print(alpha.device)  # e.g. cuda:0 or cpu
 
-scale = 0.10  # The square's edges have entered; its interior is still unfilled.
+scale = 0.10  # All four edges are present and the interior is still empty.
 summary = alpha.topology_summary(dimensions=(0, 1), a=scale, b=scale)
-modes = alpha.positive_spectrum(dim=1, a=scale, positive_modes=8)
-# Explicit full spectrum, when needed:
-# spectrum = alpha.spectra(dim=1, a=scale, b=scale)
-intervals = alpha.persistence_intervals(dim=1)
-features = alpha.harmonic_features(dim=1, a=scale)
-participation = alpha.harmonic_participation(dim=1, a=scale)
-
 print(summary["betti"])  # {0: 1, 1: 1}
-if participation["participation_complete"]:
-    point_scores = participation["point_participation"]
+print([round(m["value"], 6) for m in summary["positive_modes"][1]])  # [2.0, 2.0, 4.0]
 ```
 
-Here `a == b` describes topology at one scale; `a < b` requests a persistent
-Laplacian between scales. Alpha scales are squared-radius/power filtration
-values. Up to eight positive modes are requested; this example has only three,
-with eigenvalues approximately `2, 2, 4`.
+This square has one loop and three positive modes in dimension 1. Use
+`a == b` for a single scale or `a < b` to measure what persists from `a` to `b`.
+Alpha uses squared radii for unweighted points and power distance for
+weighted points.
 
-Supported constructions:
+```python
+intervals = alpha.persistence_intervals(dim=1)
+basis = alpha.harmonic_features(dim=1, a=scale)
+participation = alpha.harmonic_participation(dim=1, a=scale)
+if participation["participation_complete"]:
+    point_scores = participation["point_participation"]
+    print([round(p["participation"], 3) for p in point_scores])  # [0.25, 0.25, 0.25, 0.25]
+```
+
+### Supported constructions
 
 | Construction | Class | Typical input |
 |---|---|---|
@@ -140,13 +138,13 @@ Supported constructions:
 | Directed flag | `dFlag` | Weighted directed graphs in `.flag` format |
 | Cellular sheaf | `PersistentSheafLaplacian` | Filtered complexes with restriction maps |
 
-All constructions provide `get_L()`, `spectra()`, `eigenpairs()`,
-`topology_summary()`, and `estimate_laplacian()`. `persistence_intervals()` and
-`positive_spectrum()` require a retained Gudhi simplex tree, as in `Alpha`,
-`Rips`, or `Complex(simplex_tree=...)`. Directed-flag and sheaf summaries use the
-existing spectral path and infer Betti counts from numerical Laplacian nullity.
-Harmonic localization requires simplex mappings: these are retained by `Alpha`,
-`Rips`, and `dFlag`, but not by `PersistentSheafLaplacian`.
+All four classes expose `get_L()`, `spectra()`, `eigenpairs()`,
+`topology_summary()` and `estimate_laplacian()`.
+
+- `persistence_intervals()` and `positive_spectrum()` require a Gudhi simplex
+  tree. Use `Alpha`, `Rips` or `Complex(simplex_tree=...)`.
+- Harmonic localization requires a simplex mapping. `Alpha`, `Rips` and
+  `dFlag` keep this mapping. `PersistentSheafLaplacian` lacks it.
 
 ## Measure an entire filtration
 
@@ -156,112 +154,117 @@ signature = alpha.multiscale_signature(
     scales=[0.0, 0.1, 0.4], dimensions=[0, 1], pairing="all", positive_modes=3
 )
 print(signature.surface("betti")[:, :, 1])  # β₁ by start and end scale
-features = signature.to_torch()["positive_eigenvalues"]
+features = signature.to_torch()["positive_eigenvalues"]  # Same device as alpha
 valid = features.isfinite()
 signature.to_csv("square.csv")
 ```
 
-Use ordinary scales for a curve, successive pairs for adjacent scales, or all
-pairs for a persistent surface. For just Betti numbers pass
-`spectral_mode="none"`. Missing modes and unknown counts are NaN in exported
-arrays. See the [multiscale tutorial](https://github.com/Sylverity/petls-pytorch/blob/main/docs/multiscale.md)
-for frame-by-frame trajectories, graph analysis, localization and validation.
+The loop exists at 0.1 and fills in before 0.4, so the entry for (0.1, 0.4)
+is zero.
 
-**Choosing dimensions matters.** To measure cavities in three-dimensional
-point clouds, use `Alpha(max_dim=3, ...)` and query dimension 2. Setting
-`max_dim=2` drops tetrahedra, leaving their bounding surfaces unfilled.
-Rips retains one extra dimension automatically. For larger Rips inputs
-supply a finite distance threshold and check `Rips.estimate_construction(n)`.
+Choose `pairing="ordinary"` for a curve, `"successive"` for adjacent scales
+plus the final scale, or `"all"` for every pair with `a <= b`. For Betti
+counts alone on a Gudhi complex, pass `spectral_mode="none"` without
+participation or solver options.
 
-## From a crystal to an interpretable signature
+**Measuring cavities in 3D?** Use `Alpha(max_dim=3, ...)` and query dimension 2.
+With `max_dim=2`, Alpha drops the tetrahedra that fill cavities. Rips builds
+one extra dimension automatically. For large Rips inputs, set a finite
+`threshold` and check `Rips.estimate_construction(n)`.
+
+The [multiscale tutorial](https://github.com/Sylverity/petls-pytorch/blob/main/docs/multiscale.md)
+covers trajectories, graphs, localization and validation.
+
+## Locating a cavity in a crystal
+
+This example tracks the packing of 160 molecules in a finite 4 × 5 × 1
+theobromine co-crystal supercell. It uses molecular centers weighted by
+squared radii of gyration and excludes periodic homology and binding energies.
 
 ![Weighted-Alpha filtration of a 160-molecule theobromine crystal](https://raw.githubusercontent.com/Sylverity/petls-pytorch/main/docs/assets/theobromine-crystal-topology.gif)
 
-This example reduces a public experimental **160-molecule,
-1,920-heavy-atom crystal** to a scale-dependent signature:
+The magenta cage marks the molecules supporting one harmonic 2-cycle.
+Follow the white cursor to compare the Betti counts above with the smallest
+positive eigenvalues below as the violet Alpha complex grows.
 
-- **Left:** the violet Alpha scaffold grows through the crystal; the magenta
-  cage localizes one selected harmonic 2-cycle to the molecules supporting it.
-- **Top right:** `β₀`, `β₁`, and `β₂` count connected regions, tunnels, and
-  enclosed voids. The white cursor marks the scale rendered on the left.
-- **Bottom right:** the smallest positive 1- and 2-Laplacian eigenvalues reveal
-  organization that Betti numbers alone cannot distinguish.
-
-Applied frame-by-frame, the same workflow creates interpretable time series for
-assembly transitions, packing changes, persistent scale ranges, and the
-molecules driving each change.
-
-The [complete demo](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/render_demo.py),
-[reproduction guide](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/README.md), and
-[public experimental CIF](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/7235246.cif) are included.
-This is a finite-supercell demonstration, not periodic homology or a binding
-energetics calculation.
+[Reproduction guide](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/README.md)
+· [Demo code](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/render_demo.py)
+· [Experimental CIF](https://github.com/Sylverity/petls-pytorch/blob/main/examples/theobromine_crystal/7235246.cif)
 
 ## Numerical behavior
 
-- CPU is the default; select `"cuda"` explicitly or use `"auto"`.
-- All constructors now default to `float64`. Explicit `float32` uses a wider
-  default zero tolerance. The partial positive-mode solver computes in `float64`.
-- When a sparse solve cannot determine the whole kernel, `spectral_nullity`
-  is `None`. Without independent homology the Betti number is also unknown.
-  Look for `nullity_lower_bound` in the summary before interpreting counts.
-- Gudhi persistence is the authoritative homology source for Gudhi-backed
-  complexes, while numerical nullity and spectral diagnostics are reported
-  separately.
-- Gudhi homology uses coefficients modulo 11; the Laplacian uses real coefficients.
-  The positive-mode solver selects values from the real operator. Full float32
-  summaries flag disagreement with homology and withhold the gap until checked
-  at higher precision.
-- `harmonic_participation()` localizes the harmonic space using projector-diagonal
-  scores, invariant to rotations of a complete harmonic basis. Each simplex's
-  score is shared equally among its vertices; the total equals the number of
-  recovered harmonic directions. Labels are retained when available. These
-  scores localize the harmonic space collectively; individual basis vectors are
-  not canonical persistence-interval representatives. For truncated results,
-  check `participation_complete` before comparing whole-space scores.
-- Gudhi-backed `topology_summary()` defaults to requesting eight leading positive
-  modes. `positive_spectrum()` exposes the same solver directly; small problems
-  use a complete device eigensolve internally.
-- In the partial solver, sparse operator applications, projected eigensolves,
-  and residual checks stay on the selected device in float64, with no CPU
-  eigensolver fallback. Geometry and boundary indexing can still use CPU.
-- Large partial persistent solves apply a Schur correction without materializing
-  the full dense Laplacian. The active eliminated block is dense and factored
-  on the device; numerically singular blocks use a pseudoinverse. Allocation
-  guards still apply.
-- Large partial solves work in `range(L)` with a block independent of Betti
-  multiplicity. They stop when the requested positive modes meet the configured
-  relative residual tolerance, or reach the iteration limit; they do not
-  rediscover the harmonic kernel.
-- Each partial-solver mode reports its residual and `certified`, `approximate`, or
-  `unavailable` quality. Range reconstruction and orthogonality are audited.
-  These labels describe numerical checks, not formal eigenvalue enclosures.
-  Numerical nullity is `None` for range solves; authoritative homology remains
-  available. Small complete solves still compare numerical nullity to homology.
-- `spectra()` and `eigenpairs()` retain their configured solver behavior; the
-  default `eigvalsh` route computes a complete spectrum. Use
-  `spectral_mode="full"` to check the kernel boundary with eigenpairs; boundary-only complexes
-  also use that path. Its legacy sparse ordinary solver uses SciPy on CPU.
-- Harmonic localization uses a complete solve within the dense limits by default.
-  Oversized ordinary localization can use a sparse solve with truncated output;
-  persistent localization still requires a dense Laplacian and observes the
-  allocation guards.
+### Precision and defaults
 
-See [technical notes](https://github.com/Sylverity/petls-pytorch/blob/main/docs/technical-notes.md) for filtration semantics, solver
-selection, localization behavior, allocation controls, the `.flag` format, and
-the full benchmark command set.
+Complexes use `torch.float64` unless you choose `dtype=torch.float32`.
+Single precision widens the relative zero tolerance unless you set `zero_rtol` yourself.
+The partial eigensolver uses `float64` with either input precision.
+
+Gudhi computes Betti numbers modulo 11. The Laplacian uses real coefficients,
+so its nullity can differ even in exact arithmetic. If the built-in dense solver
+finds a mismatch in a `float32` summary with `spectral_mode="full"`, it sets
+`homology_spectral_agreement` to `False` for that dimension and leaves the
+gap unset. Recheck in `float64` before interpreting the difference.
+
+### Incomplete and approximate results
+
+| What you see | How to interpret it |
+|---|---|
+| `spectral_nullity=None` | The kernel dimension is unknown. Only complexes with independent homology still have a Betti count. |
+| `nullity_lower_bound` | A sparse solve established a minimum count of zero modes. |
+| `certified` | The partial mode passed the solver's strict residual and basis checks. This gives no formal eigenvalue bound. |
+| `approximate` | For partial modes, the relative residual met your tolerance. Check the residual before using the value. |
+| `unavailable` | Exclude this mode from analysis. |
+| `NaN` in a signature | The count, gap or mode is missing, or the surface cell was never sampled. Mask these entries with `isfinite()` before analysis. |
+| `participation_complete=False` | Scores describe only the recovered subspace. Compare whole-space scores only when both solves are complete. |
+
+For a complete harmonic basis, participation scores stay fixed under basis
+rotation even though individual vectors change. Each simplex splits its score
+equally among its vertices. The scores sum to the number of recovered harmonic
+directions.
+
+### Solver and memory limits
+
+**Partial spectra.** With a Gudhi tree, `topology_summary()` requests up to
+eight positive modes by default. Like `positive_spectrum()`, it keeps the
+eigensolve on the selected device. The CPU builds sparse operators and handles
+boundary indexing. Small problems use a complete device solve when memory
+limits allow. Larger problems iterate in the range of the Laplacian until
+the modes meet the residual tolerance or the solver hits its iteration limit.
+This skips the kernel, so range solves leave nullity unknown.
+
+**Full spectra.** Explicit CUDA keeps dense Laplacian construction and the
+built-in dense eigensolvers on the GPU. In `"auto"` mode on a CUDA system,
+`get_L()` builds matrices up to 256 rows on CPU and the full solvers use
+CPU for 2–512 rows. Both return tensors to the GPU. These shortcuts apply
+to full solves only. Geometry, indexing and Gudhi persistence use CPU.
+
+**Single-scale queries.** Complexes without a simplex tree, including
+`dFlag` and sheaf complexes, use the full summary path and infer Betti
+counts from nullity. At `a == b`, full summaries and harmonic localization
+use the SciPy-based CPU solver if the matrix exceeds the dense limits or
+you set `eigs_algorithm="sparse"`. This can truncate the harmonic basis.
+
+**Persistent queries.** Large partial solves apply a Schur complement without
+building the full dense Laplacian. The solver stores the active part of the
+eliminated block as a dense matrix and uses a pseudoinverse if that block
+is numerically singular. Persistent localization and full persistent
+summaries require a dense Laplacian. Check `estimate_laplacian()` before raising
+`max_matrix_rows` or `max_matrix_bytes`.
+
+See the [technical notes](https://github.com/Sylverity/petls-pytorch/blob/main/docs/technical-notes.md)
+for solver selection, allocation limits, filtration conventions and the
+`.flag` format.
 
 ## Project
 
-PETLS-PyTorch is a clean-room, PyTorch-native implementation built on the
-foundational persistent-Laplacian work of Ben Jones, Guo-Wei Wei, and the
-[PETLS project](https://github.com/bdjones13/PETLS). The reference
-[documentation](https://www.benjones-math.com/software/PETLS/) and
-[paper](https://arxiv.org/abs/2508.11560) define the shared mathematical context;
-parity tests cover common workflows without incorporating original source code.
+PETLS-PyTorch builds on the work of Ben Jones, Guo-Wei Wei and the
+[PETLS project](https://github.com/bdjones13/PETLS). Parity tests compare
+shared workflows against the original implementation. See the
+[PETLS paper](https://arxiv.org/abs/2508.11560) and
+[reference documentation](https://www.benjones-math.com/software/PETLS/).
 
-Issues and pull requests are welcome. See [CONTRIBUTING.md](https://github.com/Sylverity/petls-pytorch/blob/main/CONTRIBUTING.md) for
-development setup and checks. Licensed under [Apache-2.0](https://github.com/Sylverity/petls-pytorch/blob/main/LICENSE).
+[Contributing](https://github.com/Sylverity/petls-pytorch/blob/main/CONTRIBUTING.md)
+· [Apache-2.0 license](https://github.com/Sylverity/petls-pytorch/blob/main/LICENSE)
 
 ## Citation
 

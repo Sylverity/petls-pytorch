@@ -48,7 +48,10 @@ def test_surface_has_correct_persistence_and_exports(tmp_path, device, mode):
     assert sig.participation[4][1]["total_participation"] == pytest.approx(1)
     assert sig.participation[5][1]["filtration_b"] == 0.4
     assert sig.diagnostics[5][1]["reused_from"] == 4
-    tensors = sig.to_torch(device)
+    tensors = sig.to_torch()
+    assert sig.device == c.device
+    assert sig.to_torch(device_type="cpu")["betti"].device.type == "cpu"
+    assert sig.to_torch(device)["betti"].device == c.device
     assert all(t.device.type == device for t in tensors.values())
     torch.testing.assert_close(
         tensors["positive_eigenvalues"].cpu(),
@@ -95,11 +98,13 @@ def test_trajectory_streams_weighted_frames():
         frames(),
         iter([0.1, 0.2]),
         dimensions=iter([0, 1]),
+        device_type="cpu",
         construction_kwargs={"weights": [0.2] * 4},
     )
     # At 0.1 the loop only exists when the power weights were forwarded.
     first = next(series)
     assert consumed == [1]
+    assert first.to_torch()["betti"].device.type == "cpu"
     np.testing.assert_equal(first.betti, [[1, 1], [1, 1]])
     second = next(series)
     assert consumed == [1, 2]
@@ -108,6 +113,15 @@ def test_trajectory_streams_weighted_frames():
     np.testing.assert_equal(next(series).betti, first.betti)
     with pytest.raises(StopIteration):
         next(series)
+
+
+def test_trajectory_rejects_competing_device_selections():
+    with pytest.raises(TypeError, match="Specify device_type once"):
+        next(
+            trajectory_signatures(
+                [SQUARE], [0], device_type="cpu", construction_kwargs={"device": "auto"}
+            )
+        )
 
 
 def test_missing_features_when_persistent_query_exceeds_budget():

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from petls_pytorch._config import DEFAULT_DEVICE, DEFAULT_DTYPE
+from petls_pytorch._config import DEFAULT_DTYPE, resolve_device
 
 if TYPE_CHECKING:
     from petls_pytorch.core.filtered_boundary import FilteredBoundaryMatrix
@@ -37,29 +37,32 @@ def _sparse_gram(B: torch.Tensor, transpose_left: bool, dtype: torch.dtype) -> t
     B = B.to(dtype=dtype)
     # Large incidence matrices have only a handful of entries per column.
     # Keep the product sparse on CUDA as well as CPU until the final Gram.
-    if B.shape[0] * B.shape[1] <= 150_000 or B._nnz() > B.numel() // 8:
-        B_dense = B.to_dense()
-        if transpose_left:
-            return B_dense.T @ B_dense
-        return B_dense @ B_dense.T
+    if B.numel() > 150_000 and B._nnz() <= B.numel() // 8:
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Sparse CSR tensor support is in beta state.*",
+                    category=UserWarning,
+                )
+                left, right = (B.t(), B) if transpose_left else (B, B.t())
+                return cast(torch.Tensor, torch.sparse.mm(left, right).to_dense())
+        except torch.OutOfMemoryError:
+            raise
+        except RuntimeError:
+            # Some backends lack sparse matrix multiplication.
+            pass
+    dense = B.to_dense()
+    return dense.T @ dense if transpose_left else dense @ dense.T
 
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="Sparse CSR tensor support is in beta state.*",
-                category=UserWarning,
-            )
-            if transpose_left:
-                return cast(torch.Tensor, torch.sparse.mm(B.t(), B).to_dense())
-            return cast(torch.Tensor, torch.sparse.mm(B, B.t()).to_dense())
-    except torch.OutOfMemoryError:
-        raise
-    except RuntimeError:
-        B_dense = B.to_dense()
-        if transpose_left:
-            return B_dense.T @ B_dense
-        return B_dense @ B_dense.T
+
+def _schur_cholesky(block: torch.Tensor) -> torch.Tensor | None:
+    """Reject tiny positive pivots from roundoff even when factorization succeeds."""
+    factor, info = torch.linalg.cholesky_ex(block)
+    floor = torch.finfo(block.dtype).eps * block.shape[0] * block.diagonal().abs().max()
+    if int(info.item()) == 0 and bool((factor.diagonal().square() > floor).all()):
+        return cast(torch.Tensor, factor)
+    return None
 
 
 def _laplacian_rows(
@@ -200,7 +203,6 @@ def get_up(
 
     A = L_up_b[:a_rows, :a_rows]
     C = L_up_b[a_rows:b_rows, :a_rows]
-    B_block = C.T
     D = L_up_b[a_rows:b_rows, a_rows:b_rows]
 
     # D is positive semidefinite and may be singular, including when future rows
@@ -210,27 +212,16 @@ def get_up(
     if not bool(torch.all(active)):
         if not bool(torch.any(active)):
             return _symmetrize_lower(A)
-        D_solve = D[active][:, active]
-        C_solve = C[active]
-        B_solve = C_solve.T
-    else:
-        D_solve = D
-        C_solve = C
-        B_solve = B_block
+        D = D[active][:, active]
+        C = C[active]
 
-    # The original C++ uses LDLT which handles semidefinite matrices; fall back
-    # to the pseudoinverse if the remaining active block is still singular.
-    L_chol, info = torch.linalg.cholesky_ex(D_solve)
-    pivot_floor = torch.finfo(D_solve.dtype).eps * D_solve.shape[0] * D_solve.diagonal().abs().max()
-    if int(info.item()) == 0 and bool((L_chol.diagonal().square() > pivot_floor).all()):
-        X = torch.cholesky_solve(C_solve, L_chol)
-    else:
-        X = torch.linalg.pinv(D_solve, hermitian=True) @ C_solve
-
-    L_up = A - B_solve @ X
-    L_up = _symmetrize_lower(L_up)
-
-    return L_up
+    factor = _schur_cholesky(D)
+    X = (
+        torch.cholesky_solve(C, factor)
+        if factor is not None
+        else torch.linalg.pinv(D, hermitian=True) @ C
+    )
+    return _symmetrize_lower(A - C.T @ X)
 
 
 def get_L(
@@ -241,6 +232,8 @@ def get_L(
     top_dim: int,
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
+    *,
+    auto_device: bool = False,
 ) -> torch.Tensor:
     """
     Compute the persistent Laplacian L^{dim}(a,b) = L_up + L_down.
@@ -253,7 +246,7 @@ def get_L(
     target_device = (
         device
         if device is not None
-        else (filtered_boundaries[0].device if filtered_boundaries else DEFAULT_DEVICE)
+        else (filtered_boundaries[0].device if filtered_boundaries else resolve_device())
     )
     dtype = (
         dtype
@@ -265,7 +258,7 @@ def get_L(
     if l_rows == 0:
         return torch.empty(0, 0, dtype=dtype, device=target_device)
 
-    if target_device.type == "cuda":
+    if auto_device and target_device.type == "cuda":
         if 0 <= l_rows <= _CUDA_CPU_BUILD_FALLBACK_ROWS:
             cpu_boundaries = [fbm.cpu_mirror for fbm in filtered_boundaries]
             if all(fbm is not None for fbm in cpu_boundaries):

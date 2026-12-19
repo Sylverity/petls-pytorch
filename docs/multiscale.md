@@ -7,8 +7,8 @@ The examples here use the development checkout. Run the
 uv run --locked python examples/multiscale.py --output signature.csv
 ```
 
-Pass `--device cuda` to exercise the same checks on a GPU. No plotting software
-or reference PETLS installation is needed.
+The tutorial selects CUDA when available. Pass `--device cuda` to require a
+GPU, `--device cuda:1` for a specific GPU, or `--device cpu` for CPU execution.
 
 ## Follow a loop through a filtration
 
@@ -16,7 +16,7 @@ or reference PETLS installation is needed.
 from petls_pytorch import Alpha
 
 points = [[0, 0], [1, 0], [1, 1], [0, 1]]
-alpha = Alpha(points=points, point_labels=list("ABCD"))
+alpha = Alpha(points=points, point_labels=list("ABCD"), device_type="auto")
 sig = alpha.multiscale_signature(
     scales=[0, 0.3, 0.6],
     dimensions=[0, 1],
@@ -81,6 +81,10 @@ if support["participation_complete"]:
     print(support["point_participation"])
 ```
 
+`sig.to_torch()` places tensors on the device that computed the signature.
+Choose another destination with `sig.to_torch(device_type="cpu")` or
+`sig.to_torch(device_type="cuda:0")`. NumPy arrays stay on CPU.
+
 For Q pairs, D requested dimensions and K requested modes, `betti` and
 `spectral_gaps` have shape (Q, D). `positive_eigenvalues` has shape (Q, D, K),
 with K=0 in homology-only mode. Array columns use dimension **positions**.
@@ -108,7 +112,8 @@ series = trajectory_signatures(
     frames,
     scales=[0, 0.3, 0.6],
     dimensions=[0, 1],
-    construction_kwargs={"point_labels": list("ABCD"), "device": "auto"},
+    device_type="auto",
+    construction_kwargs={"point_labels": list("ABCD")},
 )
 betti = torch.stack([s.to_torch()["betti"] for s in series])
 print(betti[:, 1, 1])  # 1, 0, 0

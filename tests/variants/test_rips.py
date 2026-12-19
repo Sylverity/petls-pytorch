@@ -1,179 +1,38 @@
-"""Tests for the PyTorch-native Rips variant.
+"""Rips parity with the C++ PETLS implementation."""
 
-All tests compare against the original C++ ``petls.Rips`` implementation.
-"""
-
-from __future__ import annotations
-
-import numpy as np
 import pytest
 import torch
 
+from petls_pytorch import Rips
+from tests.variants.helpers import (
+    DISTANCES_RECT,
+    POINTS_RECT,
+    RECT_PATH,
+    assert_laplacian_spectra,
+    assert_spectra_match,
+)
+
 pytestmark = pytest.mark.parity
 
-from petls_pytorch.variants.rips import Rips  # noqa: E402
-from tests.reference import petls  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Tolerance
-# ---------------------------------------------------------------------------
-ATOL = 1e-4
-RTOL = 1e-3
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _extract_spectra(alpha_obj):
-    """Run ``spectra()`` and return a dict keyed by (dim, a, b)."""
-    result = {}
-    for item in alpha_obj.spectra():
-        dim, a, b, eigs = item
-        result[(dim, a, b)] = np.asarray(eigs, dtype=np.float64)
-    return result
-
-
-def _compare_spectra(ref_dict, test_dict):
-    """Assert that two spectra dicts match within tolerance."""
-    assert set(ref_dict.keys()) == set(test_dict.keys()), (
-        f"Key mismatch: ref={set(ref_dict.keys())} vs test={set(test_dict.keys())}"
-    )
-    for key in sorted(ref_dict.keys()):
-        ref_eigs = ref_dict[key]
-        test_eigs = test_dict[key]
-        assert ref_eigs.shape == test_eigs.shape, (
-            f"Shape mismatch at {key}: ref={ref_eigs.shape} vs test={test_eigs.shape}"
-        )
-        np.testing.assert_allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL)
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-POINTS_RECT = np.array(
-    [
-        [0, 0],
-        [0, 3],
-        [4, 0],
-        [4, 3],
-    ]
+@pytest.mark.parametrize("threshold", [None, 4.5])
+@pytest.mark.parametrize(
+    "source",
+    [{"points": POINTS_RECT}, {"distances": DISTANCES_RECT}, {"filename": RECT_PATH}],
+    ids=["points", "distances", "file"],
 )
-
-DISTANCES_RECT = np.array(
-    [
-        [0, 0, 0, 0],
-        [3, 0, 0, 0],
-        [4, 5, 0, 0],
-        [5, 4, 3, 0],
-    ],
-    dtype=np.float64,
-)
-
-FILE_PATH = "tests/variants/data/rips/rect.lower_distance_matrix"
+def test_spectra_vs_reference(reference_petls, threshold, source):
+    actual = Rips(**source, max_dim=3, threshold=threshold)
+    reference = reference_petls.Rips(**source, max_dim=3, threshold=threshold)
+    assert_spectra_match(actual.spectra(), reference.spectra())
 
 
-def _rips_points(threshold=None):
-    return Rips(points=POINTS_RECT, max_dim=3, threshold=threshold)
-
-
-def _rips_distances(threshold=None):
-    return Rips(distances=DISTANCES_RECT, max_dim=3, threshold=threshold)
-
-
-def _rips_file(threshold=None):
-    return Rips(filename=FILE_PATH, max_dim=3, threshold=threshold)
-
-
-def _ref_rips_points(threshold=None):
-    return petls.Rips(points=POINTS_RECT, max_dim=3, threshold=threshold)
-
-
-def _ref_rips_distances(threshold=None):
-    return petls.Rips(distances=DISTANCES_RECT, max_dim=3, threshold=threshold)
-
-
-def _ref_rips_file(threshold=None):
-    return petls.Rips(filename=FILE_PATH, max_dim=3, threshold=threshold)
-
-
-# ---------------------------------------------------------------------------
-# Spectra parity with reference (no threshold)
-# ---------------------------------------------------------------------------
-
-
-class TestRipsSpectraNoThreshold:
-    def test_points_vs_reference(self):
-        ref = _ref_rips_points()
-        test = _rips_points()
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_distances_vs_reference(self):
-        ref = _ref_rips_distances()
-        test = _rips_distances()
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_file_vs_reference(self):
-        ref = _ref_rips_file()
-        test = _rips_file()
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-
-# ---------------------------------------------------------------------------
-# Spectra parity with reference (with threshold=4.5)
-# ---------------------------------------------------------------------------
-
-
-class TestRipsSpectraThreshold:
-    def test_points_vs_reference(self):
-        ref = _ref_rips_points(threshold=4.5)
-        test = _rips_points(threshold=4.5)
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_distances_vs_reference(self):
-        ref = _ref_rips_distances(threshold=4.5)
-        test = _rips_distances(threshold=4.5)
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-    def test_file_vs_reference(self):
-        ref = _ref_rips_file(threshold=4.5)
-        test = _rips_file(threshold=4.5)
-        _compare_spectra(_extract_spectra(ref), _extract_spectra(test))
-
-
-# ---------------------------------------------------------------------------
-# Laplacian matrix properties
-# ---------------------------------------------------------------------------
-
-
-class TestRipsLaplacian:
-    def test_get_L_eigenvalues_match_reference(self):
-        ref = _ref_rips_points()
-        test = _rips_points()
-        filts = ref.pl.get_all_filtrations()
-        for dim in range(ref.pl.top_dim + 1):
-            for i in range(len(filts) - 1):
-                a, b = filts[i], filts[i + 1]
-                ref_L = torch.tensor(ref.get_L(dim, a, b), dtype=torch.float64)
-                test_L = test.get_L(dim, a, b)
-                ref_eigs = np.linalg.eigvalsh(ref_L.cpu().numpy())
-                test_eigs = np.linalg.eigvalsh(test_L.cpu().numpy())
-                np.testing.assert_allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL)
-
-    def test_get_down_eigenvalues_match_reference(self):
-        ref = _ref_rips_points()
-        test = _rips_points()
-        filts = ref.pl.get_all_filtrations()
-        for dim in range(1, ref.pl.top_dim + 1):
-            for a in filts:
-                ref_down = torch.tensor(ref.get_down(dim, a), dtype=torch.float64)
-                test_down = test.get_down(dim, a)
-                ref_eigs = np.linalg.eigvalsh(ref_down.cpu().numpy())
-                test_eigs = np.linalg.eigvalsh(test_down.cpu().numpy())
-                np.testing.assert_allclose(ref_eigs, test_eigs, atol=ATOL, rtol=RTOL)
-
-        vertex_down = test.get_down(0, 0.0)
+@pytest.mark.parametrize("method", ["get_L", "get_down"])
+def test_laplacian_spectra(reference_petls, method):
+    actual = Rips(points=POINTS_RECT, max_dim=3)
+    reference = reference_petls.Rips(points=POINTS_RECT, max_dim=3, threshold=None)
+    assert_laplacian_spectra(actual, reference, method)
+    if method == "get_down":
+        vertex_down = actual.get_down(0, 0.0)
         assert vertex_down.shape == (len(POINTS_RECT), len(POINTS_RECT))
         assert torch.count_nonzero(vertex_down) == 0

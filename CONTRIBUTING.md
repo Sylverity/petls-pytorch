@@ -32,15 +32,10 @@ python -m pip install -e ".[dev]"
 
 ## Dependency updates
 
-Wait at least 14 days after a dependency release before accepting an update.
-This repository uses Python and uv, so the equivalent of pnpm's
-`minimumReleaseAge: 20160` is a Dependabot `cooldown.default-days: 14` for both
-uv and GitHub Actions in `.github/dependabot.yml`.
-
-Before merging, verify the release dates of every updated dependency, including
-transitive packages in `uv.lock`, and require the existing CI checks to pass.
-For grouped updates, every release must meet the waiting period. Recheck the
-versions and dates if Dependabot refreshes the pull request.
+Review the release dates of all updates, including transitive dependencies
+in `uv.lock`. Each release must be at least 14 days old. Recheck dates when
+Dependabot refreshes a group. The [Dependabot configuration](https://github.com/Sylverity/petls-pytorch/blob/main/.github/dependabot.yml)
+sets this cooldown for uv and GitHub Actions.
 
 Dependabot's cooldown applies to version updates, not security updates, and it
 does not enforce a merge gate or constrain manual uv resolutions. Apply the same
@@ -89,16 +84,12 @@ guarantees stable.
 
 ## Release preparation
 
-Release validation uses Python 3.11 or newer. Before publishing, install the
-development and reference-test dependencies and run the complete suite:
+Run the [development checks](#running-checks), then test with the reference
+package installed and validate the release metadata.
 
 ```bash
 uv sync --locked --extra dev --extra parity
 uv run --frozen pytest
-uv run --frozen ruff format --check .
-uv run --frozen ruff check .
-uv run --frozen mypy src/petls_pytorch benchmark
-uv audit --locked
 uv run --frozen python scripts/check_release.py
 ```
 
@@ -109,8 +100,9 @@ be uploaded accidentally:
 uv run --frozen python -m build --no-isolation --outdir dist/release
 uv run --frozen python scripts/check_release.py --dist-dir dist/release
 uv run --frozen python -m twine check --strict dist/release/*
-uv pip install --no-deps --target /tmp/petls-wheel-check dist/release/*.whl
-uv run --no-sync python scripts/smoke_wheel.py /tmp/petls-wheel-check
+target=$(mktemp -d)
+uv pip install --no-deps --target "$target" dist/release/*.whl
+uv run --no-sync python scripts/smoke_wheel.py "$target"
 ```
 
 Use a fresh target directory for each wheel check. `--no-sync` keeps the smoke

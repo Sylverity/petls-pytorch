@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from itertools import combinations_with_replacement
+
+import numpy as np
 import pytest
 import torch
 
@@ -37,7 +40,6 @@ def test_get_L_beyond_top_dim_is_empty(small_complex32):
 
 
 def test_eigenvalues_summarize(small_complex32):
-
     betti, least = small_complex32.eigenvalues_summarize([0.0, 0.0, 0.0, 0.0])
     assert (betti, least) == (4, 0.0)
 
@@ -78,3 +80,37 @@ def test_complex_rejects_partial_boundary_data(kwargs):
 def test_spectral_single_query_rejects_missing_filtration_bound(small_complex32):
     with pytest.raises(ValueError, match="provided together"):
         small_complex32.spectra(dim=0, a=0.0)
+
+
+@pytest.fixture
+def small_complex(small_boundaries, small_filtrations):
+    return Complex(small_boundaries, small_filtrations)
+
+
+@pytest.mark.parametrize("method", ["spectra", "eigenpairs"])
+def test_allpairs_covers_every_interval_once(small_complex, method):
+    expected = [
+        (dim, a, b) for a, b in combinations_with_replacement(range(6), 2) for dim in range(3)
+    ]
+    rows = getattr(small_complex, method)(allpairs=True)
+    assert isinstance(rows, list)
+    assert [tuple(row[:3]) for row in rows] == expected
+    for dim, a, b, values, *extra in rows:
+        assert isinstance(dim, int)
+        assert isinstance(values, list)
+        np.testing.assert_allclose(values, small_complex.spectra(dim, a, b), atol=1e-10)
+        if method == "eigenpairs":
+            (vectors,) = extra
+            assert isinstance(vectors, torch.Tensor)
+            assert vectors.shape == (len(values), len(values))
+            matrix = small_complex.get_L(dim, a, b)
+            torch.testing.assert_close(matrix @ vectors, vectors * vectors.new_tensor(values))
+        else:
+            assert not extra
+
+
+def test_print_boundaries_includes_every_dimension(small_complex, capsys):
+    """print_boundaries is exposed and prints boundary information."""
+    small_complex.print_boundaries()
+    captured = capsys.readouterr()
+    assert all(f"d_{dim}" in captured.out for dim in range(3))

@@ -165,7 +165,7 @@ def test_transpose_preserves_values_and_device(tensor_device):
         matrix=data.to_sparse_coo(),
         domain_filtrations=torch.tensor([1.0, 2.0, 3.0]),
         range_filtrations=torch.tensor([0.0, 1.0]),
-        device=tensor_device,
+        device_type=tensor_device,
     )
     transposed = boundary.transpose()
     assert transposed.shape == (3, 2)

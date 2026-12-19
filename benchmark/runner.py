@@ -9,7 +9,7 @@ recorded once per dataset. Supports full spectra and device-native partial modes
 import time
 import json
 import csv
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field, fields
 from typing import List, Dict, Optional, Callable
 from pathlib import Path
 import numpy as np
@@ -58,6 +58,16 @@ class BenchmarkResult:
     eigensolver_device: str = ""
 
 
+def _write_rows(path: str | Path, rows: list[BenchmarkResult], *, append: bool = False) -> None:
+    if not rows:
+        return
+    with open(path, "a" if append else "w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=[f.name for f in fields(BenchmarkResult)])
+        if stream.tell() == 0:
+            writer.writeheader()
+        writer.writerows(asdict(row) for row in rows)
+
+
 @dataclass
 class BenchmarkSuiteResult:
     """Aggregated results for a full benchmark run."""
@@ -68,14 +78,7 @@ class BenchmarkSuiteResult:
     end_time: Optional[float] = None
 
     def to_csv(self, path: str):
-        if not self.results:
-            return
-        keys = list(asdict(self.results[0]).keys())
-        with open(path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=keys)
-            writer.writeheader()
-            for r in self.results:
-                writer.writerow(asdict(r))
+        _write_rows(path, self.results)
 
     def summary(self) -> Dict:
         completed = [r for r in self.results if not r.skipped and not r.failed]
@@ -152,24 +155,6 @@ class BenchmarkRunner:
         self.dtype = dtype
         self.verbose = verbose
         self.max_matrix_rows = max_matrix_rows
-
-    @staticmethod
-    def _result_fieldnames() -> list[str]:
-        return list(
-            asdict(
-                BenchmarkResult(
-                    package="",
-                    dataset="",
-                    n_points=0,
-                    complex_type="",
-                    max_dim=0,
-                    dim=0,
-                    filtration_a=0.0,
-                    filtration_b=0.0,
-                    matrix_rows=0,
-                )
-            ).keys()
-        )
 
     def _print(self, message: str = "") -> None:
         if self.verbose:
@@ -257,14 +242,6 @@ class BenchmarkRunner:
         if dim > complex_obj.top_dim:
             return 0
         return int(complex_obj.filtered_boundaries[dim].index_of_filtration(True, a) + 1)
-
-    def _write_partial_result(self, path: Path, result: BenchmarkResult) -> None:
-        exists = path.exists()
-        with open(path, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=self._result_fieldnames())
-            if not exists:
-                writer.writeheader()
-            writer.writerow(asdict(result))
 
     def run_trial(
         self,
@@ -360,23 +337,44 @@ class BenchmarkRunner:
         if dims is None:
             dims = list(range(max_dim + 1))
 
-        # Generate (dim, a, b) requests
         if filtration_pairs is None:
-            requests = []
-            for i in range(len(filtrations) - 1):
-                a, b = filtrations[i], filtrations[i + 1]
-                for dim in dims:
-                    requests.append((dim, a, b))
-            if include_final_request:
-                for dim in dims:
-                    requests.append((dim, filtrations[-1], filtrations[-1]))
-        else:
-            requests = []
-            for a, b in filtration_pairs:
-                for dim in dims:
-                    requests.append((dim, a, b))
-
+            filtration_pairs = list(zip(filtrations, filtrations[1:]))
+            if include_final_request and len(filtrations):
+                filtration_pairs.append((filtrations[-1], filtrations[-1]))
+        requests = [(dim, a, b) for a, b in filtration_pairs for dim in dims]
         results: List[BenchmarkResult] = []
+
+        def record(
+            matrix_rows: int,
+            *,
+            device: str = self.device,
+            dtype: str = reported_dtype,
+            aborted: bool = False,
+            **measurements,
+        ) -> BenchmarkResult:
+            result = BenchmarkResult(
+                package=package,
+                dataset=dataset_name,
+                n_points=n_points,
+                complex_type=complex_type,
+                max_dim=max_dim,
+                dim=dim,
+                filtration_a=round(a, 6) if aborted else a,
+                filtration_b=round(b, 6) if aborted else b,
+                matrix_rows=matrix_rows,
+                algorithm=self.algorithm,
+                device=device,
+                dtype=dtype,
+                seed=seed,
+                config_index=config_index,
+                request_index=request_index,
+                complex_build_time_ms=t_build_complex,
+                **measurements,
+            )
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
+            return result
 
         def record_failure(
             stage: str,
@@ -385,35 +383,37 @@ class BenchmarkRunner:
             build_time_ms: float,
             eigs_time_ms: float = 0.0,
         ) -> None:
-            result = BenchmarkResult(
-                package=package,
-                dataset=dataset_name,
-                n_points=n_points,
-                complex_type=complex_type,
-                max_dim=max_dim,
-                dim=dim,
-                filtration_a=round(a, 6),
-                filtration_b=round(b, 6),
-                matrix_rows=matrix_rows,
+            result = record(
+                matrix_rows,
                 build_time_ms=build_time_ms,
                 eigs_time_ms=eigs_time_ms,
                 total_time_ms=build_time_ms + eigs_time_ms,
-                algorithm=self.algorithm,
-                device=self.device,
-                dtype=reported_dtype,
-                seed=seed,
-                config_index=config_index,
-                request_index=request_index,
-                complex_build_time_ms=t_build_complex,
+                aborted=True,
                 failed=True,
                 failure_reason=f"{stage}: {type(error).__name__}: {error}",
             )
-            results.append(result)
-            if on_result is not None:
-                on_result(result)
             self._print(
                 f"  [{request_index:02d}/{len(requests):02d}] dim={dim} "
                 f"a={a:.4f} b={b:.4f} | FAILED {result.failure_reason}"
+            )
+
+        def record_skip(rows: int, build_ms: float | None = None) -> None:
+            result = record(
+                rows,
+                build_time_ms=build_ms or 0.0,
+                total_time_ms=build_ms or 0.0,
+                aborted=True,
+                skipped=True,
+                skip_reason=f"matrix_rows>{row_cap}",
+            )
+            size = (
+                f"size~{rows:5d}"
+                if build_ms is None
+                else f"size={rows:5d} | build={build_ms:8.1f}ms"
+            )
+            self._print(
+                f"  [{request_index:02d}/{len(requests):02d}] dim={dim} "
+                f"a={a:.4f} b={b:.4f} | {size} | SKIP {result.skip_reason}"
             )
 
         row_cap = max_matrix_rows if max_matrix_rows is not None else self.max_matrix_rows
@@ -435,15 +435,9 @@ class BenchmarkRunner:
                     )
                     continue
                 self._synchronize(package)
-                result = BenchmarkResult(
-                    package=package,
-                    dataset=dataset_name,
-                    n_points=n_points,
-                    complex_type=complex_type,
-                    max_dim=max_dim,
-                    dim=dim,
-                    filtration_a=a,
-                    filtration_b=b,
+                status = modes["calculation_status"]
+                failed = status not in {"partial_spectrum", "null_modes_only"}
+                result = record(
                     matrix_rows=modes["matrix_rows"],
                     build_time_ms=1000 * modes["construction_s"],
                     eigs_time_ms=1000 * modes["solve_s"],
@@ -451,33 +445,22 @@ class BenchmarkRunner:
                     eigenvalue_count=len(modes["smallest_eigenvalues"]),
                     betti=modes["betti"],
                     least_nonzero=modes["least_nonzero_eigenvalue"],
-                    algorithm=self.algorithm,
                     device=modes["spectrum_device"],
                     dtype="float64",
-                    seed=seed,
-                    config_index=config_index,
-                    request_index=request_index,
-                    complex_build_time_ms=t_build_complex,
                     positive_modes=modes["positive_modes"],
                     iterations=modes["iterations"],
                     working_block_size=modes["working_block_size"],
                     nullspace_handling=modes["nullspace_handling"],
                     range_reconstruction_error=modes["range_reconstruction_error"],
-                    calculation_status=modes["calculation_status"],
+                    calculation_status=status,
                     positive_eigenvalues=[mode["value"] for mode in modes["positive_modes"]],
                     spectral_nullity=modes["spectral_nullity"],
                     betti_source="gudhi_persistence",
                     spectrum_solver=modes["spectrum_solver"],
                     eigensolver_device=modes["spectrum_device"],
-                    failed=modes["calculation_status"]
-                    not in {"partial_spectrum", "null_modes_only"},
-                    failure_reason=modes["calculation_status"]
-                    if modes["calculation_status"] not in {"partial_spectrum", "null_modes_only"}
-                    else "",
+                    failed=failed,
+                    failure_reason=status if failed else "",
                 )
-                results.append(result)
-                if on_result is not None:
-                    on_result(result)
                 self._print(
                     f"  [{request_index:02d}/{len(requests):02d}] dim={dim} "
                     f"size={result.matrix_rows:5d} | total={result.total_time_ms:8.1f}ms | "
@@ -485,33 +468,7 @@ class BenchmarkRunner:
                 )
                 continue
             if row_cap is not None and rows_estimate is not None and rows_estimate > row_cap:
-                result = BenchmarkResult(
-                    package=package,
-                    dataset=dataset_name,
-                    n_points=n_points,
-                    complex_type=complex_type,
-                    max_dim=max_dim,
-                    dim=dim,
-                    filtration_a=round(a, 6),
-                    filtration_b=round(b, 6),
-                    matrix_rows=rows_estimate,
-                    algorithm=self.algorithm,
-                    device=self.device,
-                    dtype=reported_dtype,
-                    seed=seed,
-                    config_index=config_index,
-                    request_index=request_index,
-                    complex_build_time_ms=t_build_complex,
-                    skipped=True,
-                    skip_reason=f"matrix_rows>{row_cap}",
-                )
-                results.append(result)
-                if on_result is not None:
-                    on_result(result)
-                self._print(
-                    f"  [{request_index:02d}/{len(requests):02d}] dim={dim} "
-                    f"a={a:.4f} b={b:.4f} | size~{rows_estimate:5d} | SKIP {result.skip_reason}"
-                )
+                record_skip(rows_estimate)
                 continue
 
             # Matrix construction time
@@ -533,36 +490,7 @@ class BenchmarkRunner:
 
             rows = int(L.shape[0])
             if row_cap is not None and rows > row_cap:
-                result = BenchmarkResult(
-                    package=package,
-                    dataset=dataset_name,
-                    n_points=n_points,
-                    complex_type=complex_type,
-                    max_dim=max_dim,
-                    dim=dim,
-                    filtration_a=round(a, 6),
-                    filtration_b=round(b, 6),
-                    matrix_rows=rows,
-                    build_time_ms=t_build,
-                    total_time_ms=t_build,
-                    algorithm=self.algorithm,
-                    device=self.device,
-                    dtype=reported_dtype,
-                    seed=seed,
-                    config_index=config_index,
-                    request_index=request_index,
-                    complex_build_time_ms=t_build_complex,
-                    skipped=True,
-                    skip_reason=f"matrix_rows>{row_cap}",
-                )
-                results.append(result)
-                if on_result is not None:
-                    on_result(result)
-                self._print(
-                    f"  [{request_index:02d}/{len(requests):02d}] dim={dim} "
-                    f"a={a:.4f} b={b:.4f} | size={rows:5d} | build={t_build:8.1f}ms | "
-                    f"SKIP {result.skip_reason}"
-                )
+                record_skip(rows, t_build)
                 continue
 
             # Eigenvalue time
@@ -592,7 +520,6 @@ class BenchmarkRunner:
             solver_device = self.device if package == "petls-pytorch" else "cpu"
             if package == "petls-pytorch":
                 import torch
-                from petls_pytorch.core.eigenvalues import _CUDA_CPU_FALLBACK_ROWS
 
                 values = (
                     eigs.detach().cpu().numpy()
@@ -604,22 +531,18 @@ class BenchmarkRunner:
                 if complex_obj.simplex_tree is not None:
                     betti = complex_obj.persistent_betti(dim, a, b)
                     betti_source = "gudhi_persistence"
-                if self.algorithm == "sparse" or (
-                    self.device.startswith("cuda") and 1 < rows <= _CUDA_CPU_FALLBACK_ROWS
-                ):
+                # The archived baseline always routed small CUDA solves through CPU.
+                if self.device.startswith("cuda") and getattr(complex_obj, "_auto_device", True):
+                    from petls_pytorch.core.eigenvalues import _CUDA_CPU_FALLBACK_ROWS
+
+                    if 1 < rows <= _CUDA_CPU_FALLBACK_ROWS:
+                        solver_device = "cpu"
+                if self.algorithm == "sparse":
                     solver_device = "cpu"
             self._synchronize(package)
             query_time_ms = (time.perf_counter() - query_started) * 1000
 
-            result = BenchmarkResult(
-                package=package,
-                dataset=dataset_name,
-                n_points=n_points,
-                complex_type=complex_type,
-                max_dim=max_dim,
-                dim=dim,
-                filtration_a=a,
-                filtration_b=b,
+            record(
                 matrix_rows=rows,
                 build_time_ms=t_build,
                 eigs_time_ms=t_eigs,
@@ -627,23 +550,12 @@ class BenchmarkRunner:
                 eigenvalue_count=len(eigs),
                 betti=int(betti),
                 least_nonzero=float(lam),
-                algorithm=self.algorithm,
-                device=self.device,
-                dtype=reported_dtype,
-                seed=seed,
-                config_index=config_index,
-                request_index=request_index,
-                complex_build_time_ms=t_build_complex,
                 positive_eigenvalues=positive_values,
                 spectral_nullity=int(nullity),
                 betti_source=betti_source,
                 spectrum_solver=self.algorithm,
                 eigensolver_device=solver_device,
             )
-            results.append(result)
-            if on_result is not None:
-                on_result(result)
-
             self._print(
                 f"  [{request_index:02d}/{len(requests):02d}] dim={dim} a={a:.4f} b={b:.4f} | "
                 f"size={rows:5d} | build={t_build:8.1f}ms | eigs={t_eigs:8.1f}ms | "
@@ -671,23 +583,24 @@ class BenchmarkRunner:
         suite.start_time = time.perf_counter()
         csv_path = self.output_dir / f"{name}.csv"
         summary_path = self.output_dir / f"{name}_summary.json"
-        if csv_path.exists():
-            csv_path.unlink()
+        csv_path.unlink(missing_ok=True)
+
+        def save_summary() -> None:
+            summary_path.write_text(json.dumps(suite.summary(), indent=2))
 
         def on_result(result: BenchmarkResult) -> None:
+            # Leave a usable checkpoint if a later request fails or is interrupted.
             suite.results.append(result)
-            self._write_partial_result(csv_path, result)
-            with open(summary_path, "w") as f:
-                json.dump(suite.summary(), f, indent=2)
+            _write_rows(csv_path, [result], append=True)
+            save_summary()
 
         for config_index, cfg in enumerate(configs, start=1):
             self.run_trial(config_index=config_index, on_result=on_result, **cfg)
 
         suite.end_time = time.perf_counter()
 
-        suite.to_csv(str(csv_path))
-        with open(summary_path, "w") as f:
-            json.dump(suite.summary(), f, indent=2)
+        if not suite.results:
+            save_summary()
 
         if self.verbose:
             suite.print_summary()

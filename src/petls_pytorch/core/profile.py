@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import csv
 import time
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import List
 
-import numpy as np
 import torch
+
+from petls_pytorch._config import resolve_device
+from petls_pytorch.core.eigenvalues import summarize_eigenvalues
 
 
 class Timer:
@@ -88,21 +90,18 @@ class Profile:
     zero_atol: float = 1e-8
     zero_rtol: float = 1e-7
     device: torch.device | str | None = None
+    device_type: InitVar[torch.device | str | None] = field(default=None, kw_only=True)
 
     _timer_all: Timer | CudaTimer = field(default_factory=Timer)
     _timer_eigs: Timer | CudaTimer = field(default_factory=Timer)
     _timer_L: Timer | CudaTimer = field(default_factory=Timer)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, device_type: torch.device | str | None) -> None:
         if self.zero_atol < 0 or self.zero_rtol < 0:
             raise ValueError("zero_atol and zero_rtol must be non-negative")
-        resolved_device = (
-            torch.device(self.device) if self.device is not None else torch.device("cpu")
-        )
+        resolved_device = resolve_device(self.device, device_type=device_type)
         self.device = resolved_device
         if resolved_device.type == "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError("CUDA profiling requested but CUDA is unavailable")
             self._timer_all = CudaTimer(resolved_device)
             self._timer_eigs = CudaTimer(resolved_device)
             self._timer_L = CudaTimer(resolved_device)
@@ -138,22 +137,15 @@ class Profile:
         eigs: torch.Tensor | list[float],
     ) -> None:
         """Record metadata for one completed spectra computation."""
+        self._record(
+            dim, a, b, L_rows, *summarize_eigenvalues(eigs, self.zero_atol, self.zero_rtol)
+        )
+
+    def _record(self, dim: int, a: float, b: float, L_rows: int, betti: int, least: float) -> None:
         self.dims.append(dim)
         self.filtration_a.append(a)
         self.filtration_b.append(b)
         self.L_rows.append(L_rows)
-
-        eig_array = (
-            eigs.detach().cpu().numpy() if isinstance(eigs, torch.Tensor) else np.array(eigs)
-        )
-
-        spectral_scale = float(np.max(np.abs(eig_array))) if eig_array.size else 0.0
-        tol = self.zero_atol + self.zero_rtol * spectral_scale
-        absolute = np.abs(eig_array)
-        betti = int(np.sum(absolute <= tol))
-        nonzeros = absolute[absolute > tol]
-        least = float(nonzeros.min()) if len(nonzeros) > 0 else 0.0
-
         self.bettis.append(betti)
         self.lambdas.append(least)
 

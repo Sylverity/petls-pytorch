@@ -53,7 +53,6 @@ dev = [
     "certifi>=2026.10.19",
     "build==1.6.1",
     "pytest>=7.4.0",
-    "pytest-benchmark>=4.0.0",
     "pytest-cov>=7.0.0",
     "ruff==0.17.6",
     "mypy==2.4.1",
